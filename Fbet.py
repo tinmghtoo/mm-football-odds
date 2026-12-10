@@ -461,34 +461,17 @@ def to_mmt(utc_str: str) -> tuple[str, str, str]:
     return dt.strftime("%Y-%m-%d"), dt.strftime("%a, %b %d"), dt.strftime("%I:%M %p")
 
 
-def format_matchup_html(leg: dict) -> str:
+def format_matchup_plain(leg: dict) -> str:
+    """Bold မတင်ဘဲ Team 1 vs Team 2 ကို ပုံမှန်အတိုင်းပြပြီး အပေါ်သင်းကို ⭐ စတားဖြင့်ပြသည်"""
     home = leg.get("home", "Home")
     away = leg.get("away", "Away")
     fav = leg.get("favorite", "HOME")
 
     if fav == "HOME":
-        h_html = f"<strong>{home}</strong>"
-        a_html = f'<span class="dim-team">{away}</span>'
-    elif fav == "AWAY":
-        h_html = f'<span class="dim-team">{home}</span>'
-        a_html = f"<strong>{away}</strong>"
-    else:
-        h_html = f"<strong>{home}</strong>"
-        a_html = f"<strong>{away}</strong>"
-
-    return f"{h_html} vs {a_html}"
-
-
-def format_matchup_md(leg: dict) -> str:
-    home = leg.get("home", "Home")
-    away = leg.get("away", "Away")
-    fav = leg.get("favorite", "HOME")
-
-    if fav == "HOME":
-        return f"**{home}** vs {away}"
+        return f"{home} ⭐ vs {away}"
     if fav == "AWAY":
-        return f"{home} vs **{away}**"
-    return f"**{home}** vs **{away}**"
+        return f"{home} vs {away} ⭐"
+    return f"{home} ⭐ vs {away} ⭐"
 
 
 def format_leg_summary(leg: dict) -> str:
@@ -557,7 +540,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
         legs_rows += f"""
         <tr>
             <td>{l_idx}</td>
-            <td>{format_matchup_html(lg)}</td>
+            <td class="matchup-plain">{format_matchup_plain(lg)}</td>
             <td>{format_leg_summary(lg)}</td>
             <td style="text-align:center;">{lg['score_txt']}</td>
             <td style="text-align:right;">{lg['status_lbl']}</td>
@@ -620,7 +603,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
             }}
             h3 {{ margin: 0 0 5px 0; color: #111111 !important; font-size: 16px; }}
             .meta {{ font-size: 12.5px; color: #333333 !important; line-height: 1.5; }}
-            .dim-team {{ opacity: 0.5; color: #64748b !important; font-weight: 400; }}
+            .matchup-plain {{ font-weight: 400 !important; color: #111111 !important; }}
             table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
             th, td {{
                 border-bottom: 1px solid #e5e7eb;
@@ -857,7 +840,7 @@ with tab1:
             st.subheader(f"🎲 မောင်းစလစ် ပေါင်းထားသော ပွဲများ ({len(st.session_state.acc_cart)} ပွဲ)")
             for idx, leg in enumerate(st.session_state.acc_cart):
                 c_l1, c_l2 = st.columns([4, 1])
-                c_l1.markdown(f"**{idx + 1}.** {format_matchup_md(leg)} — `{format_leg_summary(leg)}`")
+                c_l1.markdown(f"{idx + 1}. {format_matchup_plain(leg)} — `{format_leg_summary(leg)}`")
                 if c_l2.button("ဖယ်မည်", key=f"rm_cart_{leg['match_id']}"):
                     st.session_state.acc_cart = [x for x in st.session_state.acc_cart if x["match_id"] != leg["match_id"]]
                     st.rerun()
@@ -1151,7 +1134,7 @@ if not st.session_state.is_admin:
                 else:
                     for idx, (raw_s, ev) in enumerate(single_evaluated, start=1):
                         lg = ev["legs"][0]
-                        title_txt = f"Single Bet #{idx} — {lg['home']} vs {lg['away']}"
+                        title_txt = f"Single Bet #{idx} — {format_matchup_plain(lg)}"
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
                             height=250,
@@ -1225,7 +1208,7 @@ else:
                         )
                     for lg in ev["legs"]:
                         st.markdown(
-                            f"- {format_matchup_md(lg)} ({lg['score_txt']}) "
+                            f"- {format_matchup_plain(lg)} ({lg['score_txt']}) "
                             f"→ `{format_leg_summary(lg)}` ({lg['status_lbl']})"
                         )
                     picked = datetime.fromisoformat(raw_s["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
