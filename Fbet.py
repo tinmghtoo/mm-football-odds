@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -170,13 +171,10 @@ def _is_valid_sha256_hex(val: str) -> bool:
 def verify_password(password: str, salt: str, expected_hash: str) -> bool:
     if not isinstance(password, str) or not isinstance(salt, str) or not isinstance(expected_hash, str):
         return False
-    if not salt or not _is_valid_sha256_hex(expected_hash):
+    if not salt or not expected_hash:
         return False
-    try:
-        _, digest = hash_password(password, salt)
-        return hashlib.compare_digest(digest.lower(), expected_hash.lower())
-    except Exception:
-        return False
+    _, digest = hash_password(password, salt)
+    return hmac.compare_digest(digest, expected_hash)
 
 
 def register_user(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
