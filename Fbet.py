@@ -4,10 +4,11 @@ import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import gspread
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-from supabase import create_client
+from google.oauth2.service_account import Credentials
 
 st.set_page_config(
     page_title="MM Football Odds & Fixtures",
@@ -76,17 +77,26 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 MMT_TZ = ZoneInfo("Asia/Yangon")
+SHEET_CHUNK_SIZE = 45000  # Google Sheets cell limit is 50,000 chars
 
 
-# ---------- Supabase Client ----------
+# ---------- Google Sheets Client ----------
 @st.cache_resource
-def get_supabase():
-    url = st.secrets["SUPABASE_URL"]
-    key = st.secrets["SUPABASE_KEY"]
-    return create_client(url, key)
+def get_worksheet():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds_info = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+    gc = gspread.authorize(creds)
+    sh = gc.open_by_key(st.secrets["SHEET_ID"].strip())
+    try:
+        ws = sh.worksheet("store")
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title="store", rows=100, cols=10)
+    return ws
 
-
-supabase = get_supabase()
 
 LEAGUES = {
     "ALL": "အားလုံး",
@@ -153,27 +163,31 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
 
 
 def verify_password(password: str, salt: str, expected_hash: str) -> bool:
+    if not isinstance(password, str) or not isinstance(salt, str) or not isinstance(expected_hash, str):
+        return False
+    if not salt or not expected_hash:
+        return False
     _, digest = hash_password(password, salt)
     return hashlib.compare_digest(digest, expected_hash)
 
 
 def register_user(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
-    clean_user = username.strip().lower()
+    clean_user = (username or "").strip().lower()
     if len(clean_user) < 3:
         return False, "Username အနည်းဆုံး ၃ လုံး ရှိရပါမည်။"
-    if len(password) < 4:
+    if len(password or "") < 4:
         return False, "Password အနည်းဆုံး ၄ လုံး ရှိရပါမည်။"
 
     users = store.setdefault("users", [])
-    if any(u.get("username", "").lower() == clean_user for u in users):
+    if any((u.get("username") or "").lower() == clean_user for u in users if isinstance(u, dict)):
         return False, "ဤ Username ဖြင့် Register လုပ်ထားပြီးသား ဖြစ်ပါသည်။"
 
     salt, pw_hash = hash_password(password)
     new_user = {
         "id": f"usr-{int(datetime.now().timestamp() * 1000)}",
         "username": clean_user,
-        "full_name": full_name.strip() or clean_user,
-        "phone": phone.strip(),
+        "full_name": (full_name or "").strip() or clean_user,
+        "phone": (phone or "").strip(),
         "status": "active",
         "salt": salt,
         "password_hash": pw_hash,
@@ -185,43 +199,65 @@ def register_user(store: dict, username: str, password: str, full_name: str = ""
 
 
 def authenticate_user(store: dict, username: str, password: str) -> tuple[dict | None, str]:
-    clean_user = username.strip().lower()
-    for u in store.get("users", []):
-        if u.get("username", "").lower() == clean_user:
+    clean_user = (username or "").strip().lower()
+    for u in store.get("users", []) or []:
+        if not isinstance(u, dict):
+            continue
+        if (u.get("username") or "").lower() == clean_user:
             if u.get("status", "active") != "active":
                 return None, "ဤ Account ကို Admin မှ ယာယီပိတ်ထားပါသည်။"
-            if verify_password(password, u.get("salt", ""), u.get("password_hash", "")):
+            salt_val = u.get("salt") or ""
+            hash_val = u.get("password_hash") or ""
+            if verify_password(password, salt_val, hash_val):
                 return u, "Login အောင်မြင်ပါသည်။"
             return None, "Password မှားယွင်းနေပါသည်။"
     return None, "User မရှိသေးပါ။ Register အရင်သွင်းပါ။"
 
 
-# ---------- Supabase Store Helpers ----------
+# ---------- Google Sheets Store Helpers ----------
 def load_store() -> dict:
-    """Supabase မှ ဒေတာ ဖတ်ပါ။ မရှိရင် default ကို သိမ်းပါ။"""
+    """Google Sheet ('store' tab) မှ JSON ဒေတာ ဖတ်ပါ။ မရှိသေးရင် default ကို သိမ်းပါ။"""
     try:
-        res = supabase.table("store").select("data").eq("id", 1).execute()
-        if res.data:
-            data = res.data[0]["data"] or {}
-            return {
-                "pin": data.get("pin", "1234"),
-                "odds": data.get("odds", {}),
-                "custom_matches": data.get("custom_matches", []),
-                "slips": data.get("slips", []),
-                "users": data.get("users", []),
-            }
+        ws = get_worksheet()
+        rows = ws.get_all_values()
+        # Row 1: header ["id", "chunk", "data"]
+        if len(rows) >= 2:
+            chunks = []
+            for r in rows[1:]:
+                if len(r) >= 3 and r[0] == "1":
+                    chunks.append((int(r[1] or 0), r[2]))
+            if chunks:
+                chunks.sort(key=lambda x: x[0])
+                raw_json = "".join(c[1] for c in chunks)
+                data = json.loads(raw_json)
+                return {
+                    "pin": data.get("pin", "1234"),
+                    "odds": data.get("odds", {}),
+                    "custom_matches": data.get("custom_matches", []),
+                    "slips": data.get("slips", []),
+                    "users": data.get("users", []),
+                }
     except Exception as e:
-        st.error(f"Supabase ဖတ်မရပါ: {e}")
-    save_store(DEFAULT_STORE)
-    return json.loads(json.dumps(DEFAULT_STORE))
+        st.error(f"Google Sheet ဖတ်မရပါ: {e}")
+
+    default_copy = json.loads(json.dumps(DEFAULT_STORE))
+    save_store(default_copy)
+    return default_copy
 
 
 def save_store(store: dict) -> None:
-    """Supabase သို့ ဒေတာ သိမ်းပါ (upsert)။"""
+    """Google Sheet ('store' tab) သို့ JSON ဒေတာ သိမ်းပါ (cell limit မကျော်စေရန် chunk ခွဲသိမ်းသည်)။"""
     try:
-        supabase.table("store").upsert({"id": 1, "data": store}).execute()
+        ws = get_worksheet()
+        raw_json = json.dumps(store, ensure_ascii=False)
+        parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
+        rows = [["id", "chunk", "data"]]
+        for idx, part in enumerate(parts):
+            rows.append(["1", str(idx), part])
+        ws.clear()
+        ws.update(range_name="A1", values=rows)
     except Exception as e:
-        st.error(f"Supabase သိမ်းမရပါ: {e}")
+        st.error(f"Google Sheet သိမ်းမရပါ: {e}")
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -373,7 +409,7 @@ store = st.session_state.store
 # Sync current_user if still present in store
 if st.session_state.current_user:
     matched_u = next(
-        (u for u in store.get("users", []) if u["id"] == st.session_state.current_user["id"]),
+        (u for u in store.get("users", []) if isinstance(u, dict) and u.get("id") == st.session_state.current_user.get("id")),
         None,
     )
     if not matched_u or matched_u.get("status", "active") != "active":
@@ -439,6 +475,10 @@ with st.sidebar:
             st.rerun()
 
         st.divider()
+        if st.button("🔄 Google Sheet မှ Data ပြန်ဖတ်မည်", use_container_width=True):
+            st.session_state.store = load_store()
+            st.rerun()
+
         key_val = st.text_input("football-data.org API Token", value=st.session_state.api_key, type="password")
         if st.button("API Key သိမ်းမည်", use_container_width=True):
             st.session_state.api_key = key_val.strip()
@@ -497,6 +537,7 @@ with tab1:
         st.write("")
         if st.button("🔄 ပြန်ခေါ်မည်", use_container_width=True):
             fetch_api_matches.clear()
+            st.session_state.store = load_store()
             st.rerun()
 
     if st.session_state.api_key:
@@ -668,11 +709,9 @@ if not st.session_state.is_admin:
                 total_stake = sum(float(s.get("stake", 0) or 0) for s in my_slips)
                 st.markdown(f"**စုစုပေါင်း ထည့်ငွေ:** `{total_stake:,.0f}` | **ပွဲအရေအတွက်:** `{len(my_slips)}`")
 
-                # Printable HTML Receipt + Browser Print button
                 slip_html = build_printable_slip_html(current_user, my_slips)
                 components.html(slip_html, height=340, scrolling=True)
 
-                # Text download option
                 plain_lines = [
                     f"MM Football Bet Slip - {current_user.get('full_name') or current_user['username']}",
                     "=" * 42,
