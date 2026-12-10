@@ -502,12 +502,12 @@ def render_odds_badges(odds: dict | None):
         st.caption(f"💡 {odds['note']}")
 
 
-def build_printable_slip_html(user: dict, evaluated_slips: list[dict]) -> str:
+def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
     now_str = datetime.now(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
-    total_stake = sum(ev["stake"] for ev in evaluated_slips)
+    total_stake = sum(float(ev.get("stake", 0) or 0) for _, ev in evaluated_slips)
     blocks_html = ""
 
-    for idx, (raw_s, ev) in enumerate(evaluated_slips, start=1):
+    for idx, (_, ev) in enumerate(evaluated_slips, start=1):
         mode_lbl = "မောင်း (Accumulator)" if ev["bet_mode"] == "ACCUMULATOR" else "Single Bet"
         legs_rows = ""
         for l_idx, lg in enumerate(ev["legs"], start=1):
@@ -610,7 +610,7 @@ def build_printable_slip_html(user: dict, evaluated_slips: list[dict]) -> str:
             <h3>🎫 MM Football Bet Slip</h3>
             <div class="meta">
                 User: <strong>{user.get('full_name') or user.get('username')}</strong> (@{user.get('username')})<br>
-                ထုတ်ယူချိန်: {now_str} | စုစုပေါင်း စလစ်: {len(evaluated_slips)} စောင် | စုစုပေါင်း ထည့်ငွေ: {sum(e['stake'] for _, e in evaluated_slips):,.0f}
+                ထုတ်ယူချိန်: {now_str} | စုစုပေါင်း စလစ်: {len(evaluated_slips)} စောင် | စုစုပေါင်း ထည့်ငွေ: {total_stake:,.0f}
             </div>
             {blocks_html}
             <div class="no-print" style="margin-top: 12px;">
