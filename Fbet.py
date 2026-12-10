@@ -161,10 +161,6 @@ DEFAULT_STORE = {
 
 # ---------- Myanmar Handicap & Over/Under Settlement Engine ----------
 def parse_mm_line(line_str: str) -> tuple[int, str, int]:
-    """
-    မြန်မာကြေး စာသား (ဥပမာ '1+80', '3-20', '=30', '=-30', '2') ကို
-    (goal_line, sign '+'/'-'/'=', percent_int) အဖြစ် ခွဲထုတ်သည်။
-    """
     s = (line_str or "").strip().replace(" ", "")
     if not s:
         return 0, "=", 0
@@ -185,14 +181,6 @@ def parse_mm_line(line_str: str) -> tuple[int, str, int]:
 
 
 def settle_mm_leg(leg: dict, score_pair: tuple[int, int] | None) -> tuple[float | None, str]:
-    """
-    ပွဲရလဒ် (home_goals, away_goals) ပေါ်မူတည်၍ မြန်မာကြေး မြှောက်ကိန်း (multiplier) တွက်ချက်သည်။
-    - အပြည့်နိုင် = 2.0 (အရင်း 1 + အမြတ် 1)
-    - ရာခိုင်နှုန်းနိုင် (ဥပမာ +80) = 1.80 (အရင်း 1 + 0.80)
-    - ရာခိုင်နှုန်းရှုံး (ဥပမာ -20) = 0.80 (အရင်း 1 - 0.20)
-    - အပြည့်ရှုံး = 0.0
-    - ပွဲမပြီးသေး = None
-    """
     if score_pair is None:
         return None, "ပွဲရလဒ် စောင့်ဆိုင်းဆဲ"
 
@@ -207,25 +195,19 @@ def settle_mm_leg(leg: dict, score_pair: tuple[int, int] | None) -> tuple[float 
 
     if pick_type == "OVER_UNDER":
         total_goals = hg + ag
-        diff = total_goals - goal_line  # ဂိုးပေါင်းနှင့် ကြေးကွာခြားချက်
+        diff = total_goals - goal_line
         if diff > 0:
-            # ကြေးထက် ဂိုးပိုများ -> Over အပြည့်နိုင်, Under အပြည့်ရှုံး
             mult = 2.0 if pick_side == "OVER" else 0.0
         elif diff < 0:
-            # ကြေးထက် ဂိုးနည်း -> Over အပြည့်ရှုံး, Under အပြည့်နိုင်
             mult = 0.0 if pick_side == "OVER" else 2.0
         else:
-            # ကြေးနှင့် ဂိုးအတိအကျတူ (ဥပမာ 3-20 တွင် 3 ဂိုး)
             if sign == "+":
-                # + ဆိုလျှင် Over ဘက်က ရာခိုင်နှုန်းစား၊ Under ဘက်က ရာခိုင်နှုန်းလျော်
                 mult = (1.0 + pct_dec) if pick_side == "OVER" else max(0.0, 1.0 - pct_dec)
             elif sign == "-":
-                # - ဆိုလျှင် Over ဘက်က ရာခိုင်နှုန်းလျော်၊ Under ဘက်က ရာခိုင်နှုန်းစား
                 mult = max(0.0, 1.0 - pct_dec) if pick_side == "OVER" else (1.0 + pct_dec)
             else:
-                mult = 1.0  # သရေ (အရင်းပြန်)
+                mult = 1.0
     else:
-        # BODY တွက်ချက်မှု
         if fav == "AWAY":
             fav_margin = ag - hg
             picked_is_fav = (pick_side == "AWAY")
@@ -233,7 +215,6 @@ def settle_mm_leg(leg: dict, score_pair: tuple[int, int] | None) -> tuple[float 
             fav_margin = hg - ag
             picked_is_fav = (pick_side == "HOME")
         else:
-            # ကြေးတူ (EVEN)
             fav_margin = (hg - ag) if pick_side == "HOME" else (ag - hg)
             picked_is_fav = True
 
@@ -252,23 +233,22 @@ def settle_mm_leg(leg: dict, score_pair: tuple[int, int] | None) -> tuple[float 
 
     mult = round(mult, 4)
     if mult == 0.0:
-        lbl = f"ရှုံး (0x)"
+        lbl = "ရှုံး (0x)"
     elif mult == 2.0:
-        lbl = f"အပြည့်နိုင် (2x)"
+        lbl = "အပြည့်နိုင် (2x)"
     elif mult == 1.0:
-        lbl = f"သရေ (1x)"
+        lbl = "သရေ (1x)"
     else:
         lbl = f"{mult:g}x"
     return mult, lbl
 
 
-def get_match_score(match: dict, results_map: dict) -> tuple[int, int] | None:
-    mid = str(match["id"])
-    res = results_map.get(mid)
+def get_match_score(match: dict | None, mid: str, results_map: dict) -> tuple[int, int] | None:
+    res = results_map.get(str(mid))
     if isinstance(res, dict) and res.get("home") is not None and res.get("away") is not None:
         return int(res["home"]), int(res["away"])
 
-    if match.get("status") == "FINISHED":
+    if match and match.get("status") == "FINISHED":
         ft = match.get("score", {}).get("fullTime", {})
         if ft.get("home") is not None and ft.get("away") is not None:
             return int(ft["home"]), int(ft["away"])
@@ -276,10 +256,13 @@ def get_match_score(match: dict, results_map: dict) -> tuple[int, int] | None:
 
 
 def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
-    """Single Bet သို့မဟုတ် Accumulator (မောင်း) စလစ်တစ်စောင်လုံး၏ ရလဒ်ကို တွက်ချက်သည်။"""
     legs = slip.get("legs") or []
     stake = float(slip.get("stake", 0) or 0)
     bet_mode = slip.get("bet_mode", "SINGLE")
+
+    # အပြည့်နိုင်လျှင် ရမည့်ငွေ (Full win multiplier = 2.0 per leg)
+    max_possible_mult = round(2.0 ** len(legs), 4) if legs else 0.0
+    max_possible_payout = round(stake * max_possible_mult, 2)
 
     leg_details = []
     combined_mult = 1.0
@@ -289,11 +272,7 @@ def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
     for leg in legs:
         mid = str(leg.get("match_id", ""))
         m_obj = matches_lookup.get(mid)
-        score_pair = get_match_score(m_obj, results_map) if m_obj else None
-        if score_pair is None and mid in results_map:
-            r = results_map[mid]
-            if r.get("home") is not None and r.get("away") is not None:
-                score_pair = (int(r["home"]), int(r["away"]))
+        score_pair = get_match_score(m_obj, mid, results_map)
 
         mult, status_lbl = settle_mm_leg(leg, score_pair)
         if mult is None:
@@ -328,6 +307,8 @@ def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
         "legs": leg_details,
         "final_mult": final_mult,
         "payout": payout,
+        "max_possible_mult": max_possible_mult,
+        "max_possible_payout": max_possible_payout,
         "overall_status": overall_status,
     }
 
@@ -502,13 +483,13 @@ def render_odds_badges(odds: dict | None):
         st.caption(f"💡 {odds['note']}")
 
 
-def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
+def build_category_slip_html(user: dict, title_lbl: str, evaluated_slips: list) -> str:
     now_str = datetime.now(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
     total_stake = sum(float(ev.get("stake", 0) or 0) for _, ev in evaluated_slips)
+    total_full_win = sum(float(ev.get("max_possible_payout", 0) or 0) for _, ev in evaluated_slips)
     blocks_html = ""
 
     for idx, (_, ev) in enumerate(evaluated_slips, start=1):
-        mode_lbl = "မောင်း (Accumulator)" if ev["bet_mode"] == "ACCUMULATOR" else "Single Bet"
         legs_rows = ""
         for l_idx, lg in enumerate(ev["legs"], start=1):
             legs_rows += f"""
@@ -525,8 +506,13 @@ def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
         blocks_html += f"""
         <div class="ticket">
             <div class="ticket-head">
-                <span><strong>#{idx} • {mode_lbl}</strong></span>
-                <span>ထည့်ငွေ: <strong>{ev['stake']:,.0f}</strong> | ရလဒ်ဆ: <strong>{mult_txt}</strong> | ပြန်ရငွေ: <strong>{pay_txt}</strong></span>
+                <span><strong>#{idx} • {title_lbl}</strong></span>
+                <span>
+                    ထည့်ငွေ: <strong>{ev['stake']:,.0f}</strong> |
+                    အပြည့်နိုင်လျှင်ရမည်: <strong>{ev['max_possible_payout']:,.0f}</strong> ({ev['max_possible_mult']:g}ဆ) |
+                    ရလဒ်ဆ: <strong>{mult_txt}</strong> |
+                    ပြန်ရငွေ: <strong>{pay_txt}</strong>
+                </span>
             </div>
             <table>
                 <thead>
@@ -562,8 +548,26 @@ def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
                 border: 2px dashed #222222;
                 border-radius: 10px;
                 padding: 16px;
-                max-width: 780px;
+                max-width: 820px;
                 margin: auto;
+            }}
+            .top-bar {{
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-start;
+                gap: 12px;
+                flex-wrap: wrap;
+                margin-bottom: 10px;
+            }}
+            .contact-note {{
+                background-color: #fef3c7 !important;
+                border: 1px solid #f59e0b;
+                color: #78350f !important;
+                padding: 8px 12px;
+                border-radius: 8px;
+                font-size: 12.5px;
+                font-weight: 600;
+                max-width: 360px;
             }}
             h3 {{ margin: 0 0 6px 0; color: #111111 !important; }}
             .meta {{ font-size: 13px; color: #333333 !important; margin-bottom: 12px; }}
@@ -578,7 +582,8 @@ def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
                 display: flex;
                 justify-content: space-between;
                 flex-wrap: wrap;
-                font-size: 13px;
+                gap: 6px;
+                font-size: 12.5px;
                 margin-bottom: 6px;
                 padding-bottom: 6px;
                 border-bottom: 1px solid #e2e8f0;
@@ -607,14 +612,22 @@ def build_printable_slip_html(user: dict, evaluated_slips: list) -> str:
     </head>
     <body>
         <div class="slip-box">
-            <h3>🎫 MM Football Bet Slip</h3>
-            <div class="meta">
-                User: <strong>{user.get('full_name') or user.get('username')}</strong> (@{user.get('username')})<br>
-                ထုတ်ယူချိန်: {now_str} | စုစုပေါင်း စလစ်: {len(evaluated_slips)} စောင် | စုစုပေါင်း ထည့်ငွေ: {total_stake:,.0f}
+            <div class="top-bar">
+                <div>
+                    <h3>🎫 {title_lbl} Bet Slip</h3>
+                    <div class="meta">
+                        User: <strong>{user.get('full_name') or user.get('username')}</strong> (@{user.get('username')})<br>
+                        ထုတ်ယူချိန်: {now_str} | စလစ်အရေအတွက်: {len(evaluated_slips)} စောင်<br>
+                        စုစုပေါင်း ထည့်ငွေ: <strong>{total_stake:,.0f}</strong> | အပြည့်နိုင်လျှင် စုစုပေါင်းရမည့်ငွေ: <strong>{total_full_win:,.0f}</strong>
+                    </div>
+                </div>
+                <div class="contact-note">
+                    လောင်းကြေးကို အတည်ပြုရန် Kpay/Wave - 09955015901 နှင့်  Telegram/Viber - 09666809166 သို့ လောင်းကြေး Slip နှင့် ငွေလွှဲပြေစာ ပေးပို့ရန်
+                </div>
             </div>
             {blocks_html}
             <div class="no-print" style="margin-top: 12px;">
-                <button class="print-btn" onclick="window.print()">🖨️ Bet Slip Print ထုတ်မည်</button>
+                <button class="print-btn" onclick="window.print()">🖨️ {title_lbl} Print ထုတ်မည်</button>
             </div>
         </div>
     </body>
@@ -630,7 +643,7 @@ if "is_admin" not in st.session_state:
 if "current_user" not in st.session_state:
     st.session_state.current_user = None
 if "acc_cart" not in st.session_state:
-    st.session_state.acc_cart = []  # မောင်းစလစ်ပေါင်းရန် ယာယီခြင်းတောင်း
+    st.session_state.acc_cart = []
 if "api_key" not in st.session_state:
     try:
         st.session_state.api_key = st.secrets.get("FOOTBALL_DATA_API_KEY", "")
@@ -639,7 +652,6 @@ if "api_key" not in st.session_state:
 
 store = st.session_state.store
 
-# Secret query flag so regular users do not see the admin login prompt
 qp = st.query_params
 show_admin_portal = st.session_state.is_admin or (qp.get("admin") == "1") or (qp.get("mode") == "staff")
 
@@ -789,8 +801,8 @@ with tab1:
     elif not st.session_state.api_key:
         st.info("API Key မထည့်ရသေးသဖြင့် Demo ပွဲစဉ်များကို ပြသထားပါသည်။")
 
-    # Accumulator (မောင်း) Builder Cart for logged-in User
     if not st.session_state.is_admin and current_user and st.session_state.acc_cart:
+        cart_full_win_mult = 2.0 ** len(st.session_state.acc_cart)
         with st.container(border=True):
             st.subheader(f"🎲 မောင်းစလစ် ပေါင်းထားသော ပွဲများ ({len(st.session_state.acc_cart)} ပွဲ)")
             for idx, leg in enumerate(st.session_state.acc_cart):
@@ -805,6 +817,7 @@ with tab1:
             else:
                 with st.form("submit_acc_slip_form"):
                     acc_stake = st.number_input("မောင်း ထည့်ငွေ (Accumulator Stake)", min_value=100, step=100, value=1000)
+                    st.info(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{acc_stake * cart_full_win_mult:,.0f}** ({cart_full_win_mult:g} ဆ)")
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.form_submit_button("✅ မောင်းစလစ် အတည်ပြုမည်", use_container_width=True):
                         store["slips"].append({
@@ -864,12 +877,13 @@ with tab1:
     else:
         for m in filtered:
             mid = str(m["id"])
+            is_custom_match = mid.startswith("custom-")
             odds = store["odds"].get(mid)
             _, date_lbl, time_lbl = to_mmt(m["utcDate"])
             home = m["homeTeam"].get("shortName") or m["homeTeam"]["name"]
             away = m["awayTeam"].get("shortName") or m["awayTeam"]["name"]
             comp_name = m.get("competition", {}).get("name", "Football")
-            score_pair = get_match_score(m, store.get("results", {}))
+            score_pair = get_match_score(m, mid, store.get("results", {}))
 
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([3, 2])
@@ -891,7 +905,7 @@ with tab1:
 
                 render_odds_badges(odds)
 
-                # User Bet Selection (User cannot edit odds lines)
+                # User Bet Selection
                 if not st.session_state.is_admin:
                     if not current_user:
                         st.caption("🔐 လောင်းရန် Sidebar မှ User Login / Register အရင်ဝင်ပါ။")
@@ -914,26 +928,28 @@ with tab1:
                             )
 
                             if pick_type == "BODY":
-                                pick_side = st.radio(
-                                    "အသင်းရွေးချယ်ပါ",
-                                    ["HOME", "AWAY"],
-                                    key=f"pside_{mid}",
-                                    format_func=lambda x: f"🏠 {home}" if x == "HOME" else f"✈️ {away}",
-                                    horizontal=True,
-                                )
+                                p_col1, p_col2 = st.columns([3, 2])
+                                with p_col1:
+                                    pick_side = st.radio(
+                                        "အသင်းရွေးချယ်ရန်",
+                                        ["HOME", "AWAY"],
+                                        key=f"pside_{mid}",
+                                        format_func=lambda x: f"🏠 {home}{fav_home}" if x == "HOME" else f"✈️ {away}{fav_away}",
+                                        horizontal=True,
+                                    )
+                                with p_col2:
+                                    st.write("")
+                                    st.caption("⭐ စတားပြထားသော အသင်းသည် အပေါ်ကြေးဖြစ်သည်")
                                 fixed_line = odds.get("body", "")
                             else:
                                 pick_side = st.radio(
-                                    "Over / Under ရွေးချယ်ပါ",
+                                    "Over / Under ရွေးချယ်ရန်",
                                     ["OVER", "UNDER"],
                                     key=f"pside_{mid}",
                                     format_func=lambda x: "⬆️ ဂိုးပေါ် (OVER)" if x == "OVER" else "⬇️ ဂိုးအောက် (UNDER)",
                                     horizontal=True,
                                 )
                                 fixed_line = odds.get("total", "")
-
-                            # Read-only display of locked line
-                            st.info(f"သတ်မှတ်ကြေး (ပြင်ဆင်ခွင့်မရှိပါ): **{fixed_line}**")
 
                             leg_payload = {
                                 "match_id": mid,
@@ -956,6 +972,7 @@ with tab1:
                                     value=1000,
                                     key=f"sstake_{mid}",
                                 )
+                                st.caption(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{single_stake * 2:,.0f}**")
                                 if st.button("1️⃣ Single Bet တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
                                     store["slips"].append({
                                         "slip_id": f"slip-{int(datetime.now().timestamp() * 1000)}",
@@ -977,7 +994,6 @@ with tab1:
                                 st.write("")
                                 st.write("")
                                 if st.button(acc_btn_lbl, key=f"btn_acc_{mid}", use_container_width=True):
-                                    # တစ်ပွဲကို တစ်ခုသာ ရွေးခွင့်ပြုသည် (ရှိပြီးသားဆိုရင် အစားထိုးမည်)
                                     st.session_state.acc_cart = [
                                         x for x in st.session_state.acc_cart if x["match_id"] != mid
                                     ] + [leg_payload]
@@ -987,9 +1003,10 @@ with tab1:
                 with st.expander("📋 ကြေးကူးယူရန် (Viber / Telegram)"):
                     st.code(format_share_text(m, odds), language="text")
 
-                # Admin: Edit odds AND enter match result (score)
+                # Admin: Edit odds (and match result only for custom matches)
                 if st.session_state.is_admin:
-                    with st.expander("✏️ ကြေးပြင်မည် & ပွဲရလဒ် (Score) ထည့်မည်"):
+                    exp_title = "✏️ ကြေးပြင်မည် & ပွဲရလဒ် (Score) ထည့်မည်" if is_custom_match else "✏️ ကြေးပြင်မည်"
+                    with st.expander(exp_title):
                         with st.form(f"edit_odds_{mid}"):
                             fav_val = st.selectbox(
                                 "အပေါ်ကြေး",
@@ -1001,24 +1018,28 @@ with tab1:
                             total_val = t_col.text_input("Over / Under ကြေး (ဥပမာ 3-20)", value=odds.get("total", "") if odds else "")
                             note_val = st.text_input("သုံးသပ်ချက်", value=odds.get("note", "") if odds else "")
 
-                            st.markdown("**⚽ ပွဲရလဒ် (Score) ထည့်သွင်းရန်**")
-                            r_chk = st.checkbox(
-                                "ပွဲပြီးဆုံးပါပြီ (ရလဒ် အတည်ပြုမည်)",
-                                value=(score_pair is not None),
-                            )
-                            sc1, sc2 = st.columns(2)
-                            h_score_val = sc1.number_input(
-                                f"{home} ဂိုး",
-                                min_value=0,
-                                step=1,
-                                value=score_pair[0] if score_pair else 0,
-                            )
-                            a_score_val = sc2.number_input(
-                                f"{away} ဂိုး",
-                                min_value=0,
-                                step=1,
-                                value=score_pair[1] if score_pair else 0,
-                            )
+                            r_chk = False
+                            h_score_val = 0
+                            a_score_val = 0
+                            if is_custom_match:
+                                st.markdown("**⚽ ပွဲရလဒ် (Score) ထည့်သွင်းရန် (အသစ်ထည့်သော ပွဲအတွက်သာ)**")
+                                r_chk = st.checkbox(
+                                    "ပွဲပြီးဆုံးပါပြီ (ရလဒ် အတည်ပြုမည်)",
+                                    value=(score_pair is not None),
+                                )
+                                sc1, sc2 = st.columns(2)
+                                h_score_val = sc1.number_input(
+                                    f"{home} ဂိုး",
+                                    min_value=0,
+                                    step=1,
+                                    value=score_pair[0] if score_pair else 0,
+                                )
+                                a_score_val = sc2.number_input(
+                                    f"{away} ဂိုး",
+                                    min_value=0,
+                                    step=1,
+                                    value=score_pair[1] if score_pair else 0,
+                                )
 
                             if st.form_submit_button("သိမ်းဆည်းမည်", use_container_width=True):
                                 store["odds"][mid] = {
@@ -1027,25 +1048,26 @@ with tab1:
                                     "total": total_val.strip(),
                                     "note": note_val.strip(),
                                 }
-                                store.setdefault("results", {})
-                                if r_chk:
-                                    store["results"][mid] = {
-                                        "home": int(h_score_val),
-                                        "away": int(a_score_val),
-                                    }
-                                else:
-                                    store["results"].pop(mid, None)
+                                if is_custom_match:
+                                    store.setdefault("results", {})
+                                    if r_chk:
+                                        store["results"][mid] = {
+                                            "home": int(h_score_val),
+                                            "away": int(a_score_val),
+                                        }
+                                    else:
+                                        store["results"].pop(mid, None)
                                 save_store(store)
                                 st.rerun()
 
-                    if mid.startswith("custom-") and st.button("🗑️ ပွဲဖျက်မည်", key=f"del_{mid}"):
+                    if is_custom_match and st.button("🗑️ ပွဲဖျက်မည်", key=f"del_{mid}"):
                         store["custom_matches"] = [x for x in store["custom_matches"] if str(x["id"]) != mid]
                         store["odds"].pop(mid, None)
                         store.get("results", {}).pop(mid, None)
                         save_store(store)
                         st.rerun()
 
-# ---------- Tab 2: Slips & Print ----------
+# ---------- Tab 2: Separate Single & Accumulator Slips & Print ----------
 if not st.session_state.is_admin:
     with tab2:
         st.subheader("🎫 ကျွန်ုပ်၏ Bet Slip & Print")
@@ -1059,28 +1081,58 @@ if not st.session_state.is_admin:
             ]
             my_slips.sort(key=lambda x: x["picked_at"], reverse=True)
 
-            if not my_slips:
+            single_evaluated = [
+                (s, evaluate_slip(s, matches_lookup, store.get("results", {})))
+                for s in my_slips if s.get("bet_mode") != "ACCUMULATOR"
+            ]
+            acc_evaluated = [
+                (s, evaluate_slip(s, matches_lookup, store.get("results", {})))
+                for s in my_slips if s.get("bet_mode") == "ACCUMULATOR"
+            ]
+
+            if not single_evaluated and not acc_evaluated:
                 st.info("သင့်တွင် ရွေးချယ်ထားသော Bet Slip မရှိသေးပါ။")
             else:
-                evaluated_list = [(s, evaluate_slip(s, matches_lookup, store.get("results", {}))) for s in my_slips]
-                total_stake = sum(ev["stake"] for _, ev in evaluated_list)
-                total_won = sum((ev["payout"] or 0.0) for _, ev in evaluated_list)
-
-                m1, m2, m3 = st.columns(3)
-                m1.metric("စလစ် အရေအတွက်", f"{len(evaluated_list)} စောင်")
-                m2.metric("စုစုပေါင်း ထည့်ငွေ", f"{total_stake:,.0f}")
-                m3.metric("စုစုပေါင်း ပြန်ရငွေ (Settled)", f"{total_won:,.0f}")
-
-                slip_html = build_printable_slip_html(current_user, evaluated_list)
-                components.html(slip_html, height=420, scrolling=True)
+                st.markdown("### 1️⃣ Single Bet Slip Print")
+                if not single_evaluated:
+                    st.caption("Single Bet စလစ် မရှိသေးပါ။")
+                else:
+                    s_stake = sum(ev["stake"] for _, ev in single_evaluated)
+                    s_full_win = sum(ev["max_possible_payout"] for _, ev in single_evaluated)
+                    st.markdown(f"**Single စုစုပေါင်း ထည့်ငွေ:** `{s_stake:,.0f}` | **အပြည့်နိုင်လျှင် ရမည့်ငွေ:** `{s_full_win:,.0f}`")
+                    components.html(
+                        build_category_slip_html(current_user, "Single Bet", single_evaluated),
+                        height=380,
+                        scrolling=True,
+                    )
 
                 st.divider()
-                for raw_s, ev in evaluated_list:
+
+                st.markdown("### 2️⃣ မောင်း (Accumulator) Slip Print")
+                if not acc_evaluated:
+                    st.caption("မောင်း (Accumulator) စလစ် မရှိသေးပါ။")
+                else:
+                    a_stake = sum(ev["stake"] for _, ev in acc_evaluated)
+                    a_full_win = sum(ev["max_possible_payout"] for _, ev in acc_evaluated)
+                    st.markdown(f"**မောင်း စုစုပေါင်း ထည့်ငွေ:** `{a_stake:,.0f}` | **အပြည့်နိုင်လျှင် ရမည့်ငွေ:** `{a_full_win:,.0f}`")
+                    components.html(
+                        build_category_slip_html(current_user, "မောင်း (Accumulator)", acc_evaluated),
+                        height=380,
+                        scrolling=True,
+                    )
+
+                st.divider()
+                st.markdown("### 📋 စလစ်စာရင်းများ")
+                for raw_s, ev in single_evaluated + acc_evaluated:
                     mode_lbl = "🎲 မောင်း (Accumulator)" if ev["bet_mode"] == "ACCUMULATOR" else "1️⃣ Single Bet"
                     mult_str = f"{ev['final_mult']:g} ဆ" if ev["final_mult"] is not None else "စောင့်ဆိုင်းဆဲ"
                     pay_str = f"{ev['payout']:,.0f}" if ev["payout"] is not None else "-"
                     with st.container(border=True):
-                        st.markdown(f"**{mode_lbl}** • ထည့်ငွေ: `{ev['stake']:,.0f}` • ရလဒ်ဆ: `{mult_str}` • ပြန်ရငွေ: `{pay_str}`")
+                        st.markdown(
+                            f"**{mode_lbl}** • ထည့်ငွေ: `{ev['stake']:,.0f}` • "
+                            f"အပြည့်နိုင်လျှင်ရမည်: `{ev['max_possible_payout']:,.0f}` • "
+                            f"ရလဒ်ဆ: `{mult_str}` • ပြန်ရငွေ: `{pay_str}`"
+                        )
                         for lg in ev["legs"]:
                             badge_cls = "odds-badge-pick"
                             if lg["mult"] == 0.0:
@@ -1122,7 +1174,8 @@ else:
                 with st.container(border=True):
                     st.markdown(
                         f"**{mode_lbl}** — `User: @{raw_s.get('username') or 'guest'}` | "
-                        f"Stake: `{ev['stake']:,.0f}` | ရလဒ်ဆ: `{mult_str}` | ပြန်ရငွေ: `{pay_str}`"
+                        f"Stake: `{ev['stake']:,.0f}` | အပြည့်နိုင်လျှင်ရမည်: `{ev['max_possible_payout']:,.0f}` | "
+                        f"ရလဒ်ဆ: `{mult_str}` | ပြန်ရငွေ: `{pay_str}`"
                     )
                     for lg in ev["legs"]:
                         st.markdown(f"- **{lg['home']} vs {lg['away']}** ({lg['score_txt']}) → `{format_leg_summary(lg)}` ({lg['status_lbl']})")
