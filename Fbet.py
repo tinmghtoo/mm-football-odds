@@ -1,9 +1,12 @@
+import hashlib
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 from supabase import create_client
 
 st.set_page_config(
@@ -13,7 +16,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# ---------- Mobile-friendly CSS ----------
+# ---------- Mobile & Print-friendly CSS ----------
 st.markdown("""
 <style>
     div[data-testid="stVerticalBlockBorderWrapper"] {
@@ -47,16 +50,33 @@ st.markdown("""
         font-weight: 600;
     }
     .odds-badge-total { background: #fff4e6; color: #a35a00; }
+    .odds-badge-pick { background: #e8f8ef; color: #166534; }
     .match-time { font-size: clamp(11px, 2.8vw, 14px); color: #666; }
+
     @media (max-width: 640px) {
         .block-container { padding: 0.8rem 0.6rem; }
         h1 { font-size: 1.3rem !important; }
         .stButton>button { width: 100%; }
     }
+
+    @media print {
+        [data-testid="stSidebar"],
+        [data-testid="stHeader"],
+        .stButton,
+        .stDownloadButton,
+        details {
+            display: none !important;
+        }
+        .block-container {
+            padding: 0 !important;
+            max-width: 100% !important;
+        }
+    }
 </style>
 """, unsafe_allow_html=True)
 
 MMT_TZ = ZoneInfo("Asia/Yangon")
+
 
 # ---------- Supabase Client ----------
 @st.cache_resource
@@ -64,6 +84,7 @@ def get_supabase():
     url = st.secrets["SUPABASE_URL"]
     key = st.secrets["SUPABASE_KEY"]
     return create_client(url, key)
+
 
 supabase = get_supabase()
 
@@ -74,6 +95,7 @@ LEAGUES = {
     "BL1": "Bundesliga",
     "SA": "Serie A",
     "CL": "Champions League",
+    "OTHER": "အခြားပြိုင်ပွဲ",
 }
 
 DEMO_MATCHES = [
@@ -118,7 +140,61 @@ DEFAULT_STORE = {
     },
     "custom_matches": [],
     "slips": [],
+    "users": [],
 }
+
+
+# ---------- Auth & Password Helpers ----------
+def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
+    if salt is None:
+        salt = os.urandom(16).hex()
+    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return salt, digest
+
+
+def verify_password(password: str, salt: str, expected_hash: str) -> bool:
+    _, digest = hash_password(password, salt)
+    return hashlib.compare_digest(digest, expected_hash)
+
+
+def register_user(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
+    clean_user = username.strip().lower()
+    if len(clean_user) < 3:
+        return False, "Username အနည်းဆုံး ၃ လုံး ရှိရပါမည်။"
+    if len(password) < 4:
+        return False, "Password အနည်းဆုံး ၄ လုံး ရှိရပါမည်။"
+
+    users = store.setdefault("users", [])
+    if any(u.get("username", "").lower() == clean_user for u in users):
+        return False, "ဤ Username ဖြင့် Register လုပ်ထားပြီးသား ဖြစ်ပါသည်။"
+
+    salt, pw_hash = hash_password(password)
+    new_user = {
+        "id": f"usr-{int(datetime.now().timestamp() * 1000)}",
+        "username": clean_user,
+        "full_name": full_name.strip() or clean_user,
+        "phone": phone.strip(),
+        "status": "active",
+        "salt": salt,
+        "password_hash": pw_hash,
+        "created_at": datetime.now(MMT_TZ).isoformat(),
+    }
+    users.append(new_user)
+    save_store(store)
+    return True, "Register အောင်မြင်ပါသည်။ ယခု Login ဝင်နိုင်ပါပြီ။"
+
+
+def authenticate_user(store: dict, username: str, password: str) -> tuple[dict | None, str]:
+    clean_user = username.strip().lower()
+    for u in store.get("users", []):
+        if u.get("username", "").lower() == clean_user:
+            if u.get("status", "active") != "active":
+                return None, "ဤ Account ကို Admin မှ ယာယီပိတ်ထားပါသည်။"
+            if verify_password(password, u.get("salt", ""), u.get("password_hash", "")):
+                return u, "Login အောင်မြင်ပါသည်။"
+            return None, "Password မှားယွင်းနေပါသည်။"
+    return None, "User မရှိသေးပါ။ Register အရင်သွင်းပါ။"
+
 
 # ---------- Supabase Store Helpers ----------
 def load_store() -> dict:
@@ -126,16 +202,16 @@ def load_store() -> dict:
     try:
         res = supabase.table("store").select("data").eq("id", 1).execute()
         if res.data:
-            data = res.data[0]["data"]
+            data = res.data[0]["data"] or {}
             return {
                 "pin": data.get("pin", "1234"),
                 "odds": data.get("odds", {}),
                 "custom_matches": data.get("custom_matches", []),
                 "slips": data.get("slips", []),
+                "users": data.get("users", []),
             }
     except Exception as e:
         st.error(f"Supabase ဖတ်မရပါ: {e}")
-    # default သိမ်း
     save_store(DEFAULT_STORE)
     return json.loads(json.dumps(DEFAULT_STORE))
 
@@ -172,6 +248,17 @@ def to_mmt(utc_str: str) -> tuple[str, str, str]:
     return dt.strftime("%Y-%m-%d"), dt.strftime("%a, %b %d"), dt.strftime("%I:%M %p")
 
 
+def format_pick_label(slip: dict) -> str:
+    pick_type = slip.get("pick_type", "BODY")
+    pick_side = slip.get("pick_side", "")
+    line_val = slip.get("line_value") or "-"
+    if pick_type == "OVER_UNDER":
+        ou_mm = "ဂိုးပေါ် (Over)" if pick_side == "OVER" else "ဂိုးအောက် (Under)"
+        return f"{ou_mm} [{line_val}]"
+    side_mm = slip.get("home", "Home") if pick_side == "HOME" else slip.get("away", "Away")
+    return f"ဘော်ဒီ - {side_mm} [{line_val}]"
+
+
 def format_share_text(match: dict, odds: dict | None) -> str:
     _, date_lbl, time_lbl = to_mmt(match["utcDate"])
     home = match["homeTeam"].get("shortName") or match["homeTeam"]["name"]
@@ -180,7 +267,7 @@ def format_share_text(match: dict, odds: dict | None) -> str:
     if odds:
         fav = home if odds.get("favorite") == "HOME" else (away if odds.get("favorite") == "AWAY" else "ကြေးတူ")
         lines.append(f"🔥 အပေါ်ကြေး: {fav}")
-        lines.append(f"📊 ဘော်ဒီ: {odds.get('body') or '-'} | ဂိုးပေါင်း: {odds.get('total') or '-'}")
+        lines.append(f"📊 ဘော်ဒီ: {odds.get('body') or '-'} | Over/Under: {odds.get('total') or '-'}")
         if odds.get("note"):
             lines.append(f"💡 {odds['note']}")
     else:
@@ -195,12 +282,77 @@ def render_odds_badges(odds: dict | None):
     body = odds.get("body") or "-"
     total = odds.get("total") or "-"
     st.markdown(
-        f'<span class="odds-badge">မောင်းကြေး ဘော်ဒီ: {body}</span>'
-        f'<span class="odds-badge odds-badge-total">ဂိုးပေါင်း: {total}</span>',
+        f'<span class="odds-badge">ဘော်ဒီ: {body}</span>'
+        f'<span class="odds-badge odds-badge-total">Over / Under: {total}</span>',
         unsafe_allow_html=True,
     )
     if odds.get("note"):
         st.caption(f"💡 {odds['note']}")
+
+
+def build_printable_slip_html(user: dict, slips: list[dict]) -> str:
+    now_str = datetime.now(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
+    total_stake = sum(float(s.get("stake", 0) or 0) for s in slips)
+    rows_html = ""
+    for idx, s in enumerate(slips, start=1):
+        _, date_lbl, time_lbl = to_mmt(s["utcDate"])
+        pick_txt = format_pick_label(s)
+        stake_val = float(s.get("stake", 0) or 0)
+        rows_html += f"""
+        <tr>
+            <td>{idx}</td>
+            <td><strong>{s['home']} vs {s['away']}</strong><br><small>{s.get('competition', '')} • {date_lbl} {time_lbl}</small></td>
+            <td>{pick_txt}</td>
+            <td style="text-align:right;">{stake_val:,.0f}</td>
+        </tr>
+        """
+
+    return f"""
+    <html>
+    <head>
+        <style>
+            body {{ font-family: Arial, sans-serif; padding: 14px; color: #111; }}
+            .slip-box {{ border: 1.5px dashed #333; border-radius: 10px; padding: 16px; max-width: 720px; margin: auto; }}
+            h3 {{ margin: 0 0 6px 0; }}
+            .meta {{ font-size: 13px; color: #555; margin-bottom: 12px; }}
+            table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
+            th, td {{ border-bottom: 1px solid #ddd; padding: 8px 6px; font-size: 13px; text-align: left; }}
+            .total-row {{ font-weight: bold; font-size: 15px; text-align: right; }}
+            .print-btn {{
+                background: #1a3d8f; color: white; border: none; padding: 10px 18px;
+                border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600;
+            }}
+            @media print {{ .no-print {{ display: none; }} }}
+        </style>
+    </head>
+    <body>
+        <div class="slip-box">
+            <h3>🎫 MM Football Bet Slip</h3>
+            <div class="meta">
+                User: <strong>{user.get('full_name') or user.get('username')}</strong> (@{user.get('username')})<br>
+                ထုတ်ယူချိန်: {now_str} | စလစ်အရေအတွက်: {len(slips)} ပွဲ
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>ပွဲစဉ်</th>
+                        <th>ရွေးချယ်မှု (Body / Over-Under)</th>
+                        <th style="text-align:right;">ထည့်ငွေ</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows_html}
+                </tbody>
+            </table>
+            <div class="total-row">စုစုပေါင်း ထည့်ငွေ: {total_stake:,.0f}</div>
+            <div class="no-print" style="margin-top: 14px;">
+                <button class="print-btn" onclick="window.print()">🖨️ Bet Slip Print ထုတ်မည်</button>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
 
 
 # ---------- Session Init ----------
@@ -208,6 +360,8 @@ if "store" not in st.session_state:
     st.session_state.store = load_store()
 if "is_admin" not in st.session_state:
     st.session_state.is_admin = False
+if "current_user" not in st.session_state:
+    st.session_state.current_user = None
 if "api_key" not in st.session_state:
     try:
         st.session_state.api_key = st.secrets.get("FOOTBALL_DATA_API_KEY", "")
@@ -216,11 +370,59 @@ if "api_key" not in st.session_state:
 
 store = st.session_state.store
 
-st.title("⚽ MM Football Odds & Fixtures")
-st.caption("မြန်မာစံတော်ချိန် (MMT) ပွဲစဉ်နှင့် Admin လောင်းကြေးဇယား")
+# Sync current_user if still present in store
+if st.session_state.current_user:
+    matched_u = next(
+        (u for u in store.get("users", []) if u["id"] == st.session_state.current_user["id"]),
+        None,
+    )
+    if not matched_u or matched_u.get("status", "active") != "active":
+        st.session_state.current_user = None
+    else:
+        st.session_state.current_user = matched_u
 
-# ---------- Sidebar ----------
+current_user = st.session_state.current_user
+
+st.title("⚽ MM Football Odds & Fixtures")
+st.caption("မြန်မာစံတော်ချိန် (MMT) ပွဲစဉ်၊ Body / Over-Under နှင့် Bet Slip စနစ်")
+
+# ---------- Sidebar: User Auth & Admin ----------
 with st.sidebar:
+    st.header("👤 User Account")
+    if current_user:
+        st.success(f"ဝင်ရောက်ထားသူ: **{current_user.get('full_name') or current_user['username']}** (@{current_user['username']})")
+        if st.button("User Logout ထွက်မည်", use_container_width=True):
+            st.session_state.current_user = None
+            st.rerun()
+    else:
+        auth_tab1, auth_tab2 = st.tabs(["Login", "Register"])
+        with auth_tab1:
+            with st.form("user_login_form"):
+                l_user = st.text_input("Username")
+                l_pass = st.text_input("Password", type="password")
+                if st.form_submit_button("Login ဝင်မည်", use_container_width=True):
+                    user_obj, msg = authenticate_user(store, l_user, l_pass)
+                    if user_obj:
+                        st.session_state.current_user = user_obj
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+        with auth_tab2:
+            with st.form("user_register_form", clear_on_submit=True):
+                r_name = st.text_input("အမည် (Full Name)")
+                r_user = st.text_input("Username (အနည်းဆုံး ၃ လုံး)")
+                r_phone = st.text_input("ဖုန်းနံပါတ် (Optional)")
+                r_pass = st.text_input("Password (အနည်းဆုံး ၄ လုံး)", type="password")
+                if st.form_submit_button("Register လုပ်မည်", use_container_width=True):
+                    ok, msg = register_user(store, r_user, r_pass, r_name, r_phone)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
+
+    st.divider()
     st.header("Admin & API")
     if not st.session_state.is_admin:
         pin_input = st.text_input("Admin PIN", type="password", placeholder="Default: 1234")
@@ -275,13 +477,13 @@ with st.sidebar:
 
 # ---------- Tabs ----------
 if st.session_state.is_admin:
-    tab1, tab2 = st.tabs(["📅 ပွဲစဉ်များ", "📋 ရွေးချယ်ထားသော စလစ်များ"])
+    tab1, tab2, tab3 = st.tabs(["📅 ပွဲစဉ်များ", "📋 အားလုံး၏ စလစ်များ", "👥 User Data စီမံရန်"])
 else:
-    tab1 = st.container()
-    tab2 = None
+    tab1, tab2 = st.tabs(["📅 ပွဲစဉ်များ", "🎫 ကျွန်ုပ်၏ Bet Slip & Print"])
+    tab3 = None
 
+# ---------- Tab 1: Matches & Betting ----------
 with tab1:
-    # ---------- Filters ----------
     col_f1, col_f2, col_f3 = st.columns([2, 1.5, 1])
     with col_f1:
         selected_league = st.selectbox("လိဂ်ရွေးချယ်ရန်", list(LEAGUES.keys()), format_func=lambda k: LEAGUES[k])
@@ -297,7 +499,6 @@ with tab1:
             fetch_api_matches.clear()
             st.rerun()
 
-    # ---------- Data ----------
     if st.session_state.api_key:
         api_matches, api_err = fetch_api_matches(st.session_state.api_key)
         if api_err:
@@ -342,7 +543,10 @@ with tab1:
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([3, 2])
                 c_top1.markdown(f"**{comp_name}**")
-                c_top2.markdown(f'<div class="match-time" style="text-align:right;">{date_lbl} • {time_lbl} MMT</div>', unsafe_allow_html=True)
+                c_top2.markdown(
+                    f'<div class="match-time" style="text-align:right;">{date_lbl} • {time_lbl} MMT</div>',
+                    unsafe_allow_html=True,
+                )
 
                 c_h, c_vs, c_a = st.columns([5, 1, 5])
                 fav_home = " ⭐" if odds and odds.get("favorite") == "HOME" else ""
@@ -359,22 +563,58 @@ with tab1:
 
                 render_odds_badges(odds)
 
-                # Public: Slip button
+                # User Bet Selection (Body or Over/Under)
                 if not st.session_state.is_admin:
-                    already = any(s["match_id"] == mid for s in store["slips"])
-                    btn_label = "✅ စလစ်ထဲ ထည့်ပြီး" if already else "➕ စလစ်ထဲ ထည့်မည်"
-                    if st.button(btn_label, key=f"slip_{mid}", use_container_width=True, disabled=already):
-                        store["slips"].append({
-                            "match_id": mid,
-                            "home": home,
-                            "away": away,
-                            "utcDate": m["utcDate"],
-                            "competition": comp_name,
-                            "odds": odds,
-                            "picked_at": datetime.now(MMT_TZ).isoformat(),
-                        })
-                        save_store(store)
-                        st.rerun()
+                    if not current_user:
+                        st.caption("🔐 Slip ထည့်ရန် Sidebar မှ User Login / Register အရင်ဝင်ပါ။")
+                    else:
+                        with st.expander("🎯 Body / Over-Under ရွေးပြီး Slip ထည့်ရန်"):
+                            with st.form(f"bet_form_{mid}"):
+                                market_mode = st.radio(
+                                    "ဈေးကွက်အမျိုးအစား",
+                                    ["OVER_UNDER", "BODY"],
+                                    format_func=lambda x: "ဂိုးပေါ် / ဂိုးအောက် (Over / Under)" if x == "OVER_UNDER" else "မောင်းကြေး / ဘော်ဒီ (Body)",
+                                    horizontal=True,
+                                )
+                                if market_mode == "OVER_UNDER":
+                                    ou_choice = st.selectbox(
+                                        "Over / Under ရွေးချယ်ပါ",
+                                        ["OVER", "UNDER"],
+                                        format_func=lambda x: "⬆️ ဂိုးပေါ် (OVER)" if x == "OVER" else "⬇️ ဂိုးအောက် (UNDER)",
+                                    )
+                                    default_ou_line = (odds or {}).get("total") or "2.5"
+                                    line_input = st.text_input("ဂိုးပေါင်းကြေး (Line)", value=default_ou_line)
+                                else:
+                                    ou_choice = st.selectbox(
+                                        "အသင်းရွေးချယ်ပါ",
+                                        ["HOME", "AWAY"],
+                                        format_func=lambda x: f"🏠 {home} (Home)" if x == "HOME" else f"✈️ {away} (Away)",
+                                    )
+                                    default_body_line = (odds or {}).get("body") or "=30"
+                                    line_input = st.text_input("ဘော်ဒီကြေး (Body Line)", value=default_body_line)
+
+                                stake_amt = st.number_input("ထည့်ငွေ (Stake)", min_value=100, step=100, value=1000)
+                                if st.form_submit_button("➕ စလစ်ထဲ ထည့်မည်", use_container_width=True):
+                                    store["slips"].append({
+                                        "slip_id": f"slip-{int(datetime.now().timestamp() * 1000)}",
+                                        "user_id": current_user["id"],
+                                        "username": current_user["username"],
+                                        "user_name": current_user.get("full_name") or current_user["username"],
+                                        "match_id": mid,
+                                        "home": home,
+                                        "away": away,
+                                        "utcDate": m["utcDate"],
+                                        "competition": comp_name,
+                                        "pick_type": market_mode,
+                                        "pick_side": ou_choice,
+                                        "line_value": line_input.strip() or "-",
+                                        "stake": float(stake_amt),
+                                        "odds": odds,
+                                        "picked_at": datetime.now(MMT_TZ).isoformat(),
+                                    })
+                                    save_store(store)
+                                    st.success("Bet Slip ထဲသို့ ထည့်ပြီးပါပြီ။")
+                                    st.rerun()
 
                 with st.expander("📋 ကြေးကူးယူရန် (Viber / Telegram)"):
                     st.code(format_share_text(m, odds), language="text")
@@ -390,7 +630,7 @@ with tab1:
                             )
                             b_col, t_col = st.columns(2)
                             body_val = b_col.text_input("မောင်းကြေး ဘော်ဒီ", value=odds.get("body", "") if odds else "")
-                            total_val = t_col.text_input("ဂိုးပေါင်းကြေး", value=odds.get("total", "") if odds else "")
+                            total_val = t_col.text_input("Over / Under ကြေး", value=odds.get("total", "") if odds else "")
                             note_val = st.text_input("သုံးသပ်ချက်", value=odds.get("note", "") if odds else "")
                             if st.form_submit_button("သိမ်းဆည်းမည်"):
                                 store["odds"][mid] = {
@@ -409,29 +649,99 @@ with tab1:
                         save_store(store)
                         st.rerun()
 
-# ---------- Admin: Slip View ----------
-if tab2 is not None:
+# ---------- Tab 2: Slips & Print ----------
+if not st.session_state.is_admin:
+    with tab2:
+        st.subheader("🎫 ကျွန်ုပ်၏ Bet Slip & Print")
+        if not current_user:
+            st.info("ကိုယ်ပိုင် Bet Slip ကြည့်ရန်နှင့် Print ထုတ်ရန် Sidebar မှ User Login / Register ဝင်ပါ။")
+        else:
+            my_slips = [
+                s for s in store.get("slips", [])
+                if s.get("user_id") == current_user["id"] or s.get("username") == current_user["username"]
+            ]
+            my_slips.sort(key=lambda x: x["picked_at"], reverse=True)
+
+            if not my_slips:
+                st.info("သင့်တွင် ရွေးချယ်ထားသော Bet Slip မရှိသေးပါ။")
+            else:
+                total_stake = sum(float(s.get("stake", 0) or 0) for s in my_slips)
+                st.markdown(f"**စုစုပေါင်း ထည့်ငွေ:** `{total_stake:,.0f}` | **ပွဲအရေအတွက်:** `{len(my_slips)}`")
+
+                # Printable HTML Receipt + Browser Print button
+                slip_html = build_printable_slip_html(current_user, my_slips)
+                components.html(slip_html, height=340, scrolling=True)
+
+                # Text download option
+                plain_lines = [
+                    f"MM Football Bet Slip - {current_user.get('full_name') or current_user['username']}",
+                    "=" * 42,
+                ]
+                for i, s in enumerate(my_slips, 1):
+                    plain_lines.append(
+                        f"{i}. {s['home']} vs {s['away']} | {format_pick_label(s)} | Stake: {float(s.get('stake', 0)):,.0f}"
+                    )
+                plain_lines.append("=" * 42)
+                plain_lines.append(f"Total Stake: {total_stake:,.0f}")
+                st.download_button(
+                    "📥 Slip ကို Text File (.txt) ဖြင့် Download ဆွဲမည်",
+                    data="\n".join(plain_lines),
+                    file_name=f"betslip_{current_user['username']}.txt",
+                    mime="text/plain",
+                    use_container_width=True,
+                )
+
+                st.divider()
+                for s in my_slips:
+                    _, date_lbl, time_lbl = to_mmt(s["utcDate"])
+                    with st.container(border=True):
+                        st.markdown(f"**{s['home']} vs {s['away']}**")
+                        st.caption(f"{s['competition']} • {date_lbl} {time_lbl} MMT")
+                        st.markdown(
+                            f'<span class="odds-badge odds-badge-pick">{format_pick_label(s)}</span>'
+                            f'<span class="odds-badge">ထည့်ငွေ: {float(s.get("stake", 0)):,.0f}</span>',
+                            unsafe_allow_html=True,
+                        )
+                        if st.button("🗑️ Slip ဖျက်မည်", key=f"u_del_{s.get('slip_id', '')}_{s['picked_at']}"):
+                            store["slips"] = [
+                                x for x in store["slips"]
+                                if not (x.get("slip_id") == s.get("slip_id") and x["picked_at"] == s["picked_at"])
+                            ]
+                            save_store(store)
+                            st.rerun()
+else:
+    # Admin Tab 2: All Users' Slips
     with tab2:
         st.subheader("📋 အသုံးပြုသူများ ရွေးချယ်ထားသော စလစ်များ")
         slips = store.get("slips", [])
         if not slips:
             st.info("စလစ် မရှိသေးပါ။")
         else:
-            for s in sorted(slips, key=lambda x: x["picked_at"], reverse=True):
+            user_filter = st.selectbox(
+                "User အလိုက် စစ်ထုတ်ရန်",
+                ["ALL"] + sorted({s.get("username") or "unknown" for s in slips}),
+            )
+            shown_slips = [
+                s for s in slips
+                if user_filter == "ALL" or (s.get("username") or "unknown") == user_filter
+            ]
+            for s in sorted(shown_slips, key=lambda x: x["picked_at"], reverse=True):
                 _, date_lbl, time_lbl = to_mmt(s["utcDate"])
                 with st.container(border=True):
-                    st.markdown(f"**{s['home']} vs {s['away']}**")
+                    st.markdown(f"**{s['home']} vs {s['away']}** — `User: @{s.get('username') or 'guest'}`")
                     st.caption(f"{s['competition']} • {date_lbl} {time_lbl} MMT")
-                    od = s.get("odds") or {}
                     st.markdown(
-                        f'<span class="odds-badge">ဘော်ဒီ: {od.get("body") or "-"}</span>'
-                        f'<span class="odds-badge odds-badge-total">ဂိုးပေါင်း: {od.get("total") or "-"}</span>',
+                        f'<span class="odds-badge odds-badge-pick">{format_pick_label(s)}</span>'
+                        f'<span class="odds-badge">ထည့်ငွေ: {float(s.get("stake", 0)):,.0f}</span>',
                         unsafe_allow_html=True,
                     )
                     picked = datetime.fromisoformat(s["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
                     st.caption(f"ရွေးချယ်ချိန်: {picked}")
-                    if st.button("🗑️ ဖျက်မည်", key=f"del_slip_{s['match_id']}_{s['picked_at']}"):
-                        store["slips"] = [x for x in store["slips"] if not (x["match_id"] == s["match_id"] and x["picked_at"] == s["picked_at"])]
+                    if st.button("🗑️ ဖျက်မည်", key=f"del_slip_{s.get('slip_id', s['match_id'])}_{s['picked_at']}"):
+                        store["slips"] = [
+                            x for x in store["slips"]
+                            if not (x["match_id"] == s["match_id"] and x["picked_at"] == s["picked_at"])
+                        ]
                         save_store(store)
                         st.rerun()
 
@@ -439,3 +749,64 @@ if tab2 is not None:
                 store["slips"] = []
                 save_store(store)
                 st.rerun()
+
+# ---------- Tab 3: Admin User Data Management ----------
+if st.session_state.is_admin and tab3 is not None:
+    with tab3:
+        st.subheader("👥 User Data စီမံခန့်ခွဲခြင်း")
+        users = store.get("users", [])
+
+        with st.expander("➕ Admin မှ User အသစ် တိုက်ရိုက်ထည့်ရန်"):
+            with st.form("admin_add_user_form", clear_on_submit=True):
+                au_name = st.text_input("အမည်")
+                au_user = st.text_input("Username")
+                au_phone = st.text_input("ဖုန်းနံပါတ်")
+                au_pass = st.text_input("Password", type="password")
+                if st.form_submit_button("User ထည့်မည်", use_container_width=True):
+                    ok, msg = register_user(store, au_user, au_pass, au_name, au_phone)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+        if not users:
+            st.info("Register လုပ်ထားသော User မရှိသေးပါ။")
+        else:
+            for idx, u in enumerate(users):
+                uid = u["id"]
+                uname = u["username"]
+                u_slips = [s for s in store.get("slips", []) if s.get("user_id") == uid or s.get("username") == uname]
+                u_stake = sum(float(s.get("stake", 0) or 0) for s in u_slips)
+                status = u.get("status", "active")
+
+                with st.container(border=True):
+                    c1, c2 = st.columns([3, 2])
+                    c1.markdown(f"**{u.get('full_name') or uname}** (`@{uname}`)")
+                    c1.caption(f"📞 {u.get('phone') or '-'} • Slip: {len(u_slips)} ပွဲ • စုစုပေါင်း: {u_stake:,.0f}")
+                    c2.markdown(f"**Status:** `{'ACTIVE' if status == 'active' else 'SUSPENDED'}`")
+
+                    act1, act2, act3 = st.columns(3)
+                    toggle_label = "⛔ ပိတ်မည်" if status == "active" else "✅ ပြန်ဖွင့်မည်"
+                    if act1.button(toggle_label, key=f"tog_usr_{uid}", use_container_width=True):
+                        store["users"][idx]["status"] = "suspended" if status == "active" else "active"
+                        save_store(store)
+                        st.rerun()
+
+                    with act2.popover("🔑 Reset Pass"):
+                        new_pw = st.text_input("Password အသစ်", key=f"npw_{uid}", type="password")
+                        if st.button("ပြောင်းမည်", key=f"save_pw_{uid}"):
+                            if len(new_pw.strip()) >= 4:
+                                salt, pwhash = hash_password(new_pw.strip())
+                                store["users"][idx]["salt"] = salt
+                                store["users"][idx]["password_hash"] = pwhash
+                                save_store(store)
+                                st.success("Password ပြောင်းပြီးပါပြီ။")
+                            else:
+                                st.error("အနည်းဆုံး ၄ လုံး ထည့်ပါ။")
+
+                    if act3.button("🗑️ User ဖျက်မည်", key=f"del_usr_{uid}", use_container_width=True):
+                        store["users"] = [x for x in store["users"] if x["id"] != uid]
+                        store["slips"] = [s for s in store["slips"] if s.get("user_id") != uid and s.get("username") != uname]
+                        save_store(store)
+                        st.rerun()
