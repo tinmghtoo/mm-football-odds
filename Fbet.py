@@ -161,14 +161,22 @@ def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
     return salt, digest
 
+def _is_valid_sha256_hex(val: str) -> bool:
+    if not isinstance(val, str) or len(val) != 64:
+        return False
+    return all(c in "0123456789abcdefABCDEF" for c in val)
+
 
 def verify_password(password: str, salt: str, expected_hash: str) -> bool:
     if not isinstance(password, str) or not isinstance(salt, str) or not isinstance(expected_hash, str):
         return False
-    if not salt or not expected_hash:
+    if not salt or not _is_valid_sha256_hex(expected_hash):
         return False
-    _, digest = hash_password(password, salt)
-    return hashlib.compare_digest(digest, expected_hash)
+    try:
+        _, digest = hash_password(password, salt)
+        return hashlib.compare_digest(digest.lower(), expected_hash.lower())
+    except Exception:
+        return False
 
 
 def register_user(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
