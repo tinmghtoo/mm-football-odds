@@ -442,6 +442,15 @@ def to_mmt(utc_str: str) -> tuple[str, str, str]:
     return dt.strftime("%Y-%m-%d"), dt.strftime("%a, %b %d"), dt.strftime("%I:%M %p")
 
 
+def get_fav_team_name(leg: dict) -> str:
+    fav = leg.get("favorite", "HOME")
+    if fav == "HOME":
+        return leg.get("home", "Home")
+    if fav == "AWAY":
+        return leg.get("away", "Away")
+    return "ကြေးတူ"
+
+
 def format_leg_summary(leg: dict) -> str:
     pick_type = leg.get("pick_type", "BODY")
     pick_side = leg.get("pick_side", "HOME")
@@ -485,23 +494,22 @@ def render_odds_badges(odds: dict | None):
 
 
 def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title: str) -> str:
-    """Single Bet တစ်စောင်ချင်းစီ သို့မဟုတ် Accumulator မောင်းတစ်တွဲချင်းစီအတွက် သီးသန့် Print Receipt HTML"""
     picked_str = datetime.fromisoformat(raw_slip["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
     slip_code = raw_slip.get("slip_id", "-")
 
     legs_rows = ""
     for l_idx, lg in enumerate(ev["legs"], start=1):
+        fav_bold = f"<strong>{get_fav_team_name(lg)}</strong>"
         legs_rows += f"""
         <tr>
             <td>{l_idx}</td>
-            <td><strong>{lg['home']} vs {lg['away']}</strong></td>
+            <td><strong>{lg['home']} vs {lg['away']}</strong><br><span class="fav-line">အပေါ်သင်း: {fav_bold}</span></td>
             <td>{format_leg_summary(lg)}</td>
             <td style="text-align:center;">{lg['score_txt']}</td>
             <td style="text-align:right;">{lg['status_lbl']}</td>
         </tr>
         """
 
-    # ပွဲမပြီးသေးခင်သာ 'အပြည့်နိုင်လျှင်ရမည်' ကို ပြသပြီး ပွဲပြီးသွားလျှင် ဖြုတ်ထားမည်
     if ev["is_finished"]:
         mult_txt = f"{ev['final_mult']:g} ဆ" if ev["final_mult"] is not None else "-"
         pay_txt = f"{ev['payout']:,.0f}" if ev["payout"] is not None else "0"
@@ -558,6 +566,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
             }}
             h3 {{ margin: 0 0 5px 0; color: #111111 !important; font-size: 16px; }}
             .meta {{ font-size: 12.5px; color: #333333 !important; line-height: 1.5; }}
+            .fav-line {{ font-size: 11.5px; color: #111111 !important; }}
             table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
             th, td {{
                 border-bottom: 1px solid #e5e7eb;
@@ -592,14 +601,14 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
                     </div>
                 </div>
                 <div class="contact-note">
-                    လောင်းကြေးကို အတည်ပြုရန် Kpay/Wave - 09955015901 (TMH) နှင့် Telegram/Viber - 09666809166 သို့ လောင်းကြေး Slip နှင့် ငွေလွှဲပြေစာ ပေးပို့ရန်
+                    လောင်းကြေးကို အတည်ပြုရန် Telegram/Viber - 09666809166 သို့ လောင်းကြေး Slip နှင့် ငွေလွှဲပြေစာ ပေးပို့ရန်
                 </div>
             </div>
             <table>
                 <thead>
                     <tr>
                         <th>#</th>
-                        <th>ပွဲစဉ်</th>
+                        <th>ပွဲစဉ် / အပေါ်သင်း</th>
                         <th>ရွေးချယ်မှု</th>
                         <th style="text-align:center;">ရလဒ်</th>
                         <th style="text-align:right;">အခြေအနေ</th>
@@ -788,7 +797,10 @@ with tab1:
             st.subheader(f"🎲 မောင်းစလစ် ပေါင်းထားသော ပွဲများ ({len(st.session_state.acc_cart)} ပွဲ)")
             for idx, leg in enumerate(st.session_state.acc_cart):
                 c_l1, c_l2 = st.columns([4, 1])
-                c_l1.markdown(f"**{idx + 1}. {leg['home']} vs {leg['away']}** — `{format_leg_summary(leg)}`")
+                c_l1.markdown(
+                    f"**{idx + 1}. {leg['home']} vs {leg['away']}** "
+                    f"(အပေါ်သင်း: **{get_fav_team_name(leg)}**) — `{format_leg_summary(leg)}`"
+                )
                 if c_l2.button("ဖယ်မည်", key=f"rm_cart_{leg['match_id']}"):
                     st.session_state.acc_cart = [x for x in st.session_state.acc_cart if x["match_id"] != leg["match_id"]]
                     st.rerun()
@@ -886,7 +898,6 @@ with tab1:
 
                 render_odds_badges(odds)
 
-                # User Bet Selection
                 if not st.session_state.is_admin:
                     if not current_user:
                         st.caption("🔐 လောင်းရန် Sidebar မှ User Login / Register အရင်ဝင်ပါ။")
@@ -985,7 +996,6 @@ with tab1:
                 with st.expander("📋 ကြေးကူးယူရန် (Viber / Telegram)"):
                     st.code(format_share_text(m, odds), language="text")
 
-                # Admin: Edit odds (and match result only for custom matches)
                 if st.session_state.is_admin:
                     exp_title = "✏️ ကြေးပြင်မည် & ပွဲရလဒ် (Score) ထည့်မည်" if is_custom_match else "✏️ ကြေးပြင်မည်"
                     with st.expander(exp_title):
@@ -1084,7 +1094,7 @@ if not st.session_state.is_admin:
                         title_txt = f"Single Bet #{idx} — {lg['home']} vs {lg['away']}"
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
-                            height=245,
+                            height=260,
                             scrolling=True,
                         )
                         if st.button(
@@ -1106,7 +1116,7 @@ if not st.session_state.is_admin:
                 else:
                     for idx, (raw_s, ev) in enumerate(acc_evaluated, start=1):
                         title_txt = f"မောင်း (Accumulator) #{idx} — {len(ev['legs'])} ပွဲမောင်း"
-                        box_height = min(480, 215 + len(ev["legs"]) * 34)
+                        box_height = min(500, 225 + len(ev["legs"]) * 40)
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
                             height=box_height,
@@ -1154,7 +1164,11 @@ else:
                             f"Stake: `{ev['stake']:,.0f}` | အပြည့်နိုင်လျှင်ရမည်: `{ev['max_possible_payout']:,.0f}`"
                         )
                     for lg in ev["legs"]:
-                        st.markdown(f"- **{lg['home']} vs {lg['away']}** ({lg['score_txt']}) → `{format_leg_summary(lg)}` ({lg['status_lbl']})")
+                        fav_txt = f"**{get_fav_team_name(lg)}**"
+                        st.markdown(
+                            f"- **{lg['home']} vs {lg['away']}** (အပေါ်သင်း: {fav_txt} • {lg['score_txt']}) "
+                            f"→ `{format_leg_summary(lg)}` ({lg['status_lbl']})"
+                        )
                     picked = datetime.fromisoformat(raw_s["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
                     st.caption(f"တင်ချိန်: {picked}")
                     if st.button("🗑️ ဖျက်မည်", key=f"del_slip_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}"):
