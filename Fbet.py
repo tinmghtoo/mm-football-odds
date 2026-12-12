@@ -24,6 +24,7 @@ st.set_page_config(
 # ---------- Mobile & Print-friendly CSS ----------
 st.markdown("""
 <style>
+    * { box-sizing: border-box; }
     div[data-testid="stVerticalBlockBorderWrapper"] {
         border-radius: 14px;
         padding: 4px 8px;
@@ -31,7 +32,7 @@ st.markdown("""
         box-shadow: 0 2px 6px rgba(0,0,0,0.08);
     }
     .team-name {
-        font-size: clamp(16px, 4vw, 22px);
+        font-size: clamp(15px, 4vw, 22px);
         font-weight: 700;
         line-height: 1.2;
         word-break: break-word;
@@ -39,7 +40,7 @@ st.markdown("""
     .team-name-home { text-align: left; }
     .team-name-away { text-align: right; }
     .vs-text {
-        font-size: clamp(13px, 3vw, 16px);
+        font-size: clamp(12px, 3vw, 16px);
         color: #888;
         text-align: center;
         padding-top: 6px;
@@ -90,6 +91,7 @@ st.markdown("""
     }
 
     @media print {
+        @page { margin: 6mm; }
         [data-testid="stSidebar"],
         [data-testid="stHeader"],
         .stButton,
@@ -109,7 +111,10 @@ MMT_TZ = ZoneInfo("Asia/Yangon")
 SHEET_CHUNK_SIZE = 45000
 PAYMENT_ACCOUNTS_TEXT = "KPay / WavePay: 09955015901 (TMH)"
 PBKDF2_ITERATIONS = 120_000
-SESSION_TIMEOUT_SEC = 7200  # 2 hours inactivity timeout
+SESSION_TIMEOUT_SEC = 7200
+BET_CUTOFF_MINUTES = 10
+MIN_DEPOSIT_MMK = 5000
+MIN_WITHDRAW_MMK = 10000
 
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
@@ -405,6 +410,51 @@ def is_match_finished(match: dict | None, mid: str, results_map: dict) -> bool:
     return False
 
 
+def is_match_live_or_started(match: dict | None) -> bool:
+    if not match:
+        return False
+    status_val = str(match.get("status", "")).upper()
+    if status_val in ("IN_PLAY", "LIVE", "PAUSED", "HALF_TIME", "EXTRA_TIME", "PENALTY_SHOOTOUT", "FINISHED", "FT", "AWARDED"):
+        return True
+    utc_str = match.get("utcDate")
+    if utc_str:
+        try:
+            ko_dt = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
+            if datetime.now(timezone.utc) >= ko_dt:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def is_betting_closed(match: dict | None, mid: str, results_map: dict, cutoff_minutes: int = BET_CUTOFF_MINUTES) -> tuple[bool, str]:
+    """ပွဲပြီးဆုံးခြင်း၊ ပွဲလာနေခြင်း၊ သို့မဟုတ် ပွဲမစခင် ၁၀ မိနစ်အလိုရောက်ပါက လောင်းခွင့်ပိတ်သည်"""
+    if is_match_finished(match, mid, results_map):
+        return True, "🏁 ပြီးဆုံးသွားသော ပွဲဖြစ်၍ လောင်းကြေး ထည့်သွင်း၍ မရပါ။"
+
+    if not match:
+        return True, "⏳ ပွဲအချက်အလက် မပြည့်စုံသေးသဖြင့် ယာယီပိတ်ထားပါသည်။"
+
+    status_val = str(match.get("status", "")).upper()
+    if status_val in ("IN_PLAY", "LIVE", "PAUSED", "HALF_TIME", "EXTRA_TIME", "PENALTY_SHOOTOUT"):
+        return True, "🔴 ပွဲလာနေစဉ်အတွင်း လောင်း၍ မရပါ (ကြေးပိတ်ထားပါသည်)။"
+
+    utc_str = match.get("utcDate")
+    if utc_str:
+        try:
+            ko_dt = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
+            now_utc = datetime.now(timezone.utc)
+            cutoff_dt = ko_dt - timedelta(minutes=cutoff_minutes)
+            if now_utc >= ko_dt:
+                return True, "🔴 ပွဲစတင်နေပြီဖြစ်၍ လောင်း၍ မရပါ။"
+            if now_utc >= cutoff_dt:
+                return True, f"🔒 ပွဲမစခင် {cutoff_minutes} မိနစ်အလို ကြေးပိတ်ပြီးဖြစ်၍ လောင်း၍ မရတော့ပါ။"
+        except Exception:
+            pass
+
+    return False, ""
+
+
 def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
     legs = slip.get("legs") or []
     stake = float(slip.get("stake", 0) or 0)
@@ -686,7 +736,7 @@ def format_share_text(match: dict, odds: dict | None, score_pair: tuple[int, int
     return "\n".join(lines)
 
 
-def render_match_status_or_odds(odds: dict | None, score_pair: tuple[int, int] | None, finished: bool):
+def render_match_status_or_odds(odds: dict | None, score_pair: tuple[int, int] | None, finished: bool, live_or_started: bool):
     if finished:
         if score_pair is not None:
             st.markdown(
@@ -710,7 +760,9 @@ def render_match_status_or_odds(odds: dict | None, score_pair: tuple[int, int] |
         f'<span class="odds-badge odds-badge-total">Over / Under: {total}</span>',
         unsafe_allow_html=True,
     )
-    if odds.get("note"):
+    if live_or_started:
+        st.caption("🔴 ပွဲစတင်နေပြီ / လာနေပါသည်")
+    elif odds.get("note"):
         st.caption(f"💡 {odds['note']}")
 
 
@@ -727,11 +779,11 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
     for l_idx, lg in enumerate(ev["legs"], start=1):
         legs_rows += f"""
         <tr>
-            <td>{l_idx}</td>
+            <td class="col-num">{l_idx}</td>
             <td class="matchup-plain">{html.escape(format_matchup_plain(lg))}</td>
             <td>{html.escape(format_leg_summary(lg))}</td>
-            <td style="text-align:center;">{html.escape(str(lg['score_txt']))}</td>
-            <td style="text-align:right;">{html.escape(str(lg['status_lbl']))}</td>
+            <td class="col-score">{html.escape(str(lg['score_txt']))}</td>
+            <td class="col-status">{html.escape(str(lg['status_lbl']))}</td>
         </tr>
         """
 
@@ -754,63 +806,115 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
     <html>
     <head>
         <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <style>
+            * {{ box-sizing: border-box; }}
             html, body {{
                 background-color: #ffffff !important;
                 color: #111111 !important;
-                font-family: Arial, sans-serif;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
                 margin: 0;
-                padding: 10px;
+                padding: 6px;
+                width: 100%;
+                overflow-x: hidden;
             }}
             .slip-box {{
                 background-color: #ffffff !important;
                 color: #111111 !important;
-                border: 2px dashed #222222;
-                border-radius: 10px;
-                padding: 14px;
-                max-width: 820px;
-                margin: auto;
+                border: 1.5px dashed #222222;
+                border-radius: 8px;
+                padding: 10px;
+                width: 100%;
+                max-width: 780px;
+                margin: 0 auto;
             }}
             .top-bar {{
                 display: flex;
-                justify-content: space-between;
-                align-items: flex-start;
-                gap: 12px;
-                flex-wrap: wrap;
+                flex-direction: column;
+                gap: 8px;
                 margin-bottom: 8px;
             }}
             .contact-note {{
                 background-color: #fef3c7 !important;
                 border: 1px solid #f59e0b;
                 color: #78350f !important;
-                padding: 8px 12px;
-                border-radius: 8px;
-                font-size: 12px;
+                padding: 7px 10px;
+                border-radius: 6px;
+                font-size: 11px;
                 font-weight: 600;
-                max-width: 350px;
+                line-height: 1.4;
+                width: 100%;
             }}
-            h3 {{ margin: 0 0 5px 0; color: #111111 !important; font-size: 16px; }}
-            .meta {{ font-size: 12.5px; color: #333333 !important; line-height: 1.5; }}
-            .matchup-plain {{ font-weight: 400 !important; color: #111111 !important; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+            h3 {{
+                margin: 0 0 4px 0;
+                color: #111111 !important;
+                font-size: 14px;
+                line-height: 1.3;
+                word-break: break-word;
+            }}
+            .meta {{
+                font-size: 11.5px;
+                color: #333333 !important;
+                line-height: 1.45;
+                word-break: break-word;
+            }}
+            .matchup-plain {{
+                font-weight: 400 !important;
+                color: #111111 !important;
+                word-break: break-word;
+            }}
+            table {{
+                width: 100%;
+                border-collapse: collapse;
+                margin-top: 6px;
+                table-layout: fixed;
+            }}
             th, td {{
                 border-bottom: 1px solid #e5e7eb;
-                padding: 6px 5px;
-                font-size: 12.5px;
+                padding: 5px 4px;
+                font-size: 11px;
+                line-height: 1.35;
                 text-align: left;
                 color: #111111 !important;
+                vertical-align: top;
+                word-break: break-word;
             }}
+            th {{
+                font-weight: 700;
+                background-color: #f8fafc !important;
+            }}
+            .col-num {{ width: 24px; }}
+            .col-score {{ width: 52px; text-align: center; }}
+            .col-status {{ width: 72px; text-align: right; }}
             .print-btn {{
                 background-color: #1a3d8f;
                 color: #ffffff !important;
                 border: none;
-                padding: 8px 16px;
-                border-radius: 8px;
+                padding: 8px 14px;
+                border-radius: 7px;
                 cursor: pointer;
-                font-size: 13px;
+                font-size: 12px;
                 font-weight: 600;
+                width: 100%;
             }}
-            @media print {{ .no-print {{ display: none !important; }} }}
+            @media (min-width: 600px) {{
+                html, body {{ padding: 10px; }}
+                .slip-box {{ padding: 14px; }}
+                .top-bar {{ flex-direction: row; justify-content: space-between; align-items: flex-start; }}
+                .contact-note {{ max-width: 340px; width: auto; font-size: 12px; }}
+                h3 {{ font-size: 15px; }}
+                .meta {{ font-size: 12.5px; }}
+                th, td {{ padding: 6px 5px; font-size: 12px; }}
+                .col-num {{ width: 30px; }}
+                .col-score {{ width: 64px; }}
+                .col-status {{ width: 88px; }}
+                .print-btn {{ width: auto; }}
+            }}
+            @media print {{
+                html, body {{ padding: 0 !important; }}
+                .slip-box {{ border: 1px solid #000 !important; padding: 8px !important; }}
+                .no-print {{ display: none !important; }}
+            }}
         </style>
     </head>
     <body>
@@ -832,11 +936,11 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
             <table>
                 <thead>
                     <tr>
-                        <th>#</th>
+                        <th class="col-num">#</th>
                         <th>ပွဲစဉ်</th>
                         <th>ရွေးချယ်မှု</th>
-                        <th style="text-align:center;">ရလဒ်</th>
-                        <th style="text-align:right;">အခြေအနေ</th>
+                        <th class="col-score">ရလဒ်</th>
+                        <th class="col-status">အခြေအနေ</th>
                     </tr>
                 </thead>
                 <tbody>{legs_rows}</tbody>
@@ -913,9 +1017,10 @@ else:
 all_matches = store["custom_matches"] + matches_source
 matches_lookup = {str(m["id"]): m for m in all_matches}
 
+# Clean any closed/finished matches out of accumulator cart
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
-    if not is_match_finished(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))
+    if not is_betting_closed(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))[0]
 ]
 
 user_wallet = get_user_wallet_summary(store, current_user, matches_lookup) if current_user else None
@@ -1111,12 +1216,12 @@ with tab1:
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.form_submit_button("✅ မောင်းစလစ် အတည်ပြုမည်", use_container_width=True):
                         fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
-                        any_cart_finished = any(
-                            is_match_finished(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))
-                            for x in st.session_state.acc_cart
-                        )
-                        if any_cart_finished:
-                            st.error("⚠️ မောင်းထဲမှ ပွဲတစ်ပွဲ ပြီးဆုံးသွားပြီ ဖြစ်ပါသည်။")
+                        closed_legs = [
+                            x for x in st.session_state.acc_cart
+                            if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))[0]
+                        ]
+                        if closed_legs:
+                            st.error("⚠️ မောင်းထဲမှ ပွဲတစ်ပွဲသည် ကြေးပိတ်ပြီး / ပွဲစနေပြီ ဖြစ်ပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
                         elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
                             st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
                         else:
@@ -1191,6 +1296,8 @@ with tab1:
             comp_name = m.get("competition", {}).get("name", "Football")
             score_pair = get_match_score(m, mid, store.get("results", {}))
             finished = is_match_finished(m, mid, store.get("results", {}))
+            live_started = is_match_live_or_started(m)
+            bet_closed, closed_reason = is_betting_closed(m, mid, store.get("results", {}), BET_CUTOFF_MINUTES)
 
             with st.container(border=True):
                 c_top1, c_top2 = st.columns([3, 2])
@@ -1201,8 +1308,8 @@ with tab1:
                 )
 
                 c_h, c_vs, c_a = st.columns([5, 1, 5])
-                fav_home = " ⭐" if (not finished and odds and odds.get("favorite") == "HOME") else ""
-                fav_away = " ⭐" if (not finished and odds and odds.get("favorite") == "AWAY") else ""
+                fav_home = " ⭐" if (not bet_closed and odds and odds.get("favorite") == "HOME") else ""
+                fav_away = " ⭐" if (not bet_closed and odds and odds.get("favorite") == "AWAY") else ""
                 c_h.markdown(f'<div class="team-name team-name-home">{html.escape(home)}{fav_home}</div>', unsafe_allow_html=True)
                 if score_pair is not None:
                     c_vs.markdown(f'<div class="vs-text"><b>{score_pair[0]} : {score_pair[1]}</b></div>', unsafe_allow_html=True)
@@ -1210,11 +1317,11 @@ with tab1:
                     c_vs.markdown('<div class="vs-text">VS</div>', unsafe_allow_html=True)
                 c_a.markdown(f'<div class="team-name team-name-away">{html.escape(away)}{fav_away}</div>', unsafe_allow_html=True)
 
-                render_match_status_or_odds(odds, score_pair, finished)
+                render_match_status_or_odds(odds, score_pair, finished, live_started)
 
                 if not st.session_state.is_admin:
-                    if finished:
-                        st.caption("🏁 ပြီးဆုံးသွားသော ပွဲဖြစ်၍ လောင်းကြေး ထည့်သွင်း၍ မရပါ။")
+                    if bet_closed:
+                        st.caption(closed_reason)
                     elif not current_user:
                         st.caption("🔐 လောင်းရန် Sidebar မှ User Login / Register အရင်ဝင်ပါ။")
                     elif not odds or (not odds.get("body") and not odds.get("total")):
@@ -1282,9 +1389,10 @@ with tab1:
                                 )
                                 st.caption(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{single_stake * 2:,.0f}**")
                                 if st.button("1️⃣ Single Bet တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
+                                    now_closed, now_reason = is_betting_closed(m, mid, store.get("results", {}), BET_CUTOFF_MINUTES)
                                     fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
-                                    if is_match_finished(m, mid, store.get("results", {})):
-                                        st.error("⚠️ ဤပွဲ ပြီးဆုံးသွားပြီ ဖြစ်ပါသည်။")
+                                    if now_closed:
+                                        st.error(now_reason)
                                     elif float(single_stake) <= 0 or float(single_stake) > fresh_wallet["balance"]:
                                         st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
                                     else:
@@ -1308,11 +1416,15 @@ with tab1:
                                 st.write("")
                                 st.write("")
                                 if st.button(acc_btn_lbl, key=f"btn_acc_{mid}", use_container_width=True):
-                                    st.session_state.acc_cart = [
-                                        x for x in st.session_state.acc_cart if x["match_id"] != mid
-                                    ] + [leg_payload]
-                                    st.toast(f"{home} vs {away} ကို မောင်းစလစ်ထဲ ထည့်ပြီးပါပြီ။")
-                                    st.rerun()
+                                    now_closed, now_reason = is_betting_closed(m, mid, store.get("results", {}), BET_CUTOFF_MINUTES)
+                                    if now_closed:
+                                        st.error(now_reason)
+                                    else:
+                                        st.session_state.acc_cart = [
+                                            x for x in st.session_state.acc_cart if x["match_id"] != mid
+                                        ] + [leg_payload]
+                                        st.toast(f"{home} vs {away} ကို မောင်းစလစ်ထဲ ထည့်ပြီးပါပြီ။")
+                                        st.rerun()
 
                 with st.expander("📋 ကြေး / ရလဒ် ကူးယူရန် (Viber / Telegram)"):
                     st.code(format_share_text(m, odds, score_pair), language="text")
@@ -1415,7 +1527,7 @@ if not st.session_state.is_admin:
                         title_txt = f"Single Bet #{idx} — {format_matchup_plain(lg)}"
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
-                            height=250,
+                            height=300,
                             scrolling=True,
                         )
                         if not ev["is_finished"] and st.button(
@@ -1437,7 +1549,7 @@ if not st.session_state.is_admin:
                 else:
                     for idx, (raw_s, ev) in enumerate(acc_evaluated, start=1):
                         title_txt = f"မောင်း (Accumulator) #{idx} — {len(ev['legs'])} ပွဲမောင်း"
-                        box_height = min(490, 220 + len(ev["legs"]) * 36)
+                        box_height = min(560, 265 + len(ev["legs"]) * 44)
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
                             height=box_height,
@@ -1512,23 +1624,34 @@ if not st.session_state.is_admin:
             m3.metric("🏆 စုစုပေါင်း အနိုင်ရငွေ", f"{user_wallet['total_payout']:,.0f} ကျပ်")
             m4.metric("📤 ထုတ်ယူပြီးငွေ", f"{user_wallet['approved_withdraw']:,.0f} ကျပ်")
 
-            st.info(f"📌 ငွေလွှဲရန် အကောင့် — **{PAYMENT_ACCOUNTS_TEXT}** (ငွေလွှဲပြီးပါက Transaction ID နောက်ဆုံးဂဏန်းများ ထည့်သွင်းတင်ပြပါ)")
+            st.info(
+                f"📌 ငွေလွှဲရန် အကောင့် — **{PAYMENT_ACCOUNTS_TEXT}** | "
+                f"အနည်းဆုံး ငွေသွင်း: **{MIN_DEPOSIT_MMK:,} ကျပ်** • အနည်းဆုံး ငွေထုတ်: **{MIN_WITHDRAW_MMK:,} ကျပ်**"
+            )
 
             tx_col1, tx_col2 = st.columns(2)
 
             with tx_col1:
                 with st.container(border=True):
-                    st.markdown("### 📥 ငွေသွင်းရန် (Deposit)")
+                    st.markdown(f"### 📥 ငွေသွင်းရန် (အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ်)")
                     with st.form("user_deposit_form", clear_on_submit=True):
                         dep_method = st.selectbox("ငွေပေးချေမှု စနစ်", ["KBZPay (KPay)", "WavePay"], key="dep_m")
-                        dep_amount = st.number_input("ငွေသွင်းပမာဏ (ကျပ်)", min_value=1000, step=1000, value=10000, key="dep_a")
+                        dep_amount = st.number_input(
+                            "ငွေသွင်းပမာဏ (ကျပ်)",
+                            min_value=MIN_DEPOSIT_MMK,
+                            step=1000,
+                            value=MIN_DEPOSIT_MMK,
+                            key="dep_a",
+                        )
                         dep_sender_name = st.text_input("ငွေလွှဲသူ အကောင့်အမည်", placeholder="ဥပမာ - U Kyaw Kyaw")
                         dep_sender_phone = st.text_input("ငွေလွှဲသူ ဖုန်းနံပါတ်", value=current_user.get("phone", ""), placeholder="09xxxxxxxxx")
                         dep_ref = st.text_input("Transaction ID / ပြေစာနံပါတ် (နောက်ဆုံး ၆ လုံး)", placeholder="ဥပမာ - 123456")
                         dep_note = st.text_input("မှတ်ချက် (Optional)")
                         if st.form_submit_button("✅ ငွေသွင်းစာရင်း တင်မည်", use_container_width=True):
                             clean_ref = re.sub(r"\s+", "", dep_ref or "")
-                            if not dep_sender_name.strip() or len(clean_ref) < 4:
+                            if float(dep_amount) < MIN_DEPOSIT_MMK:
+                                st.error(f"⚠️ ငွေသွင်းပမာဏသည် အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် ရှိရပါမည်။")
+                            elif not dep_sender_name.strip() or len(clean_ref) < 4:
                                 st.error("ငွေလွှဲသူ အမည် နှင့် Transaction ID နံပါတ် (အနည်းဆုံး ၄ လုံး) မှန်ကန်စွာ ထည့်သွင်းပါ။")
                             elif dep_sender_phone.strip() and not is_valid_mm_phone(dep_sender_phone):
                                 st.error("ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ။")
@@ -1557,16 +1680,24 @@ if not st.session_state.is_admin:
 
             with tx_col2:
                 with st.container(border=True):
-                    st.markdown("### 📤 ငွေထုတ်ရန် (Withdraw)")
+                    st.markdown(f"### 📤 ငွေထုတ်ရန် (အနည်းဆုံး {MIN_WITHDRAW_MMK:,} ကျပ်)")
                     with st.form("user_withdraw_form", clear_on_submit=True):
                         wd_method = st.selectbox("လက်ခံမည့် အကောင့်အမျိုးအစား", ["KBZPay (KPay)", "WavePay"], key="wd_m")
-                        wd_amount = st.number_input("ငွေထုတ်ပမာဏ (ကျပ်)", min_value=1000, step=1000, value=5000, key="wd_a")
+                        wd_amount = st.number_input(
+                            "ငွေထုတ်ပမာဏ (ကျပ်)",
+                            min_value=MIN_WITHDRAW_MMK,
+                            step=1000,
+                            value=MIN_WITHDRAW_MMK,
+                            key="wd_a",
+                        )
                         wd_acc_name = st.text_input("လက်ခံမည့် အကောင့်အမည်", value=current_user.get("full_name", ""))
                         wd_acc_phone = st.text_input("လက်ခံမည့် ဖုန်းနံပါတ်", value=current_user.get("phone", ""), placeholder="09xxxxxxxxx")
                         wd_note = st.text_input("မှတ်ချက် (Optional)", key="wd_n")
                         if st.form_submit_button("💸 ငွေထုတ်ရန် တောင်းဆိုမည်", use_container_width=True):
                             fresh_w = get_user_wallet_summary(store, current_user, matches_lookup)
-                            if float(wd_amount) > fresh_w["balance"]:
+                            if float(wd_amount) < MIN_WITHDRAW_MMK:
+                                st.error(f"⚠️ ငွေထုတ်ပမာဏသည် အနည်းဆုံး {MIN_WITHDRAW_MMK:,} ကျပ် ရှိရပါမည်။")
+                            elif float(wd_amount) > fresh_w["balance"]:
                                 st.error(f"⚠️ လက်ကျန်ငွေ ({fresh_w['balance']:,.0f} ကျပ်) ထက် ပိုထုတ်၍ မရပါ။")
                             elif not wd_acc_name.strip() or not is_valid_mm_phone(wd_acc_phone):
                                 st.error("လက်ခံမည့် အကောင့်အမည် နှင့် မှန်ကန်သော ဖုန်းနံပါတ် ထည့်သွင်းပါ။")
