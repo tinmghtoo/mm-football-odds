@@ -178,7 +178,6 @@ def verify_and_upgrade_admin_pin(store: dict, pin_input: str) -> bool:
     if pin_salt and pin_hash:
         return verify_secret_pbkdf2(pin_input, pin_salt, pin_hash)
 
-    # Legacy plain PIN migration
     legacy_pin = str(store.get("pin") or "1234")
     if hmac.compare_digest(pin_input, legacy_pin):
         new_salt, new_hash = hash_secret_pbkdf2(pin_input)
@@ -234,13 +233,22 @@ def get_worksheet():
 
 LEAGUES = {
     "ALL": "အားလုံး",
-    "PL": "Premier League",
-    "PD": "La Liga",
+    "WC": "FIFA World Cup",
+    "CL": "UEFA Champions League",
     "BL1": "Bundesliga",
+    "DED": "Eredivisie",
+    "BSA": "Campeonato Brasileiro Série A",
+    "PD": "Primera Division",
+    "FL1": "Ligue 1",
+    "ELC": "Championship",
+    "PPL": "Primeira Liga",
+    "EC": "European Championship",
     "SA": "Serie A",
-    "CL": "Champions League",
+    "PL": "Premier League",
     "OTHER": "အခြားပြိုင်ပွဲ",
 }
+
+CUSTOM_LEAGUE_CODES = [k for k in LEAGUES.keys() if k != "ALL"]
 
 DEMO_MATCHES = [
     {
@@ -263,7 +271,7 @@ DEMO_MATCHES = [
     },
     {
         "id": "demo-3",
-        "competition": {"code": "PD", "name": "La Liga"},
+        "competition": {"code": "PD", "name": "Primera Division"},
         "utcDate": (datetime.now(timezone.utc) + timedelta(hours=26)).isoformat(),
         "status": "TIMED",
         "homeTeam": {"name": "Real Madrid CF", "shortName": "Real Madrid"},
@@ -551,7 +559,6 @@ def authenticate_user(store: dict, username: str, password: str) -> tuple[dict |
                     return u, "Login အောင်မြင်ပါသည်။"
             else:
                 if verify_legacy_sha256(password, salt_val, hash_val):
-                    # Auto-upgrade legacy SHA-256 hash to PBKDF2
                     new_salt, new_hash = hash_secret_pbkdf2(password)
                     u["hash_algo"] = "pbkdf2_sha256"
                     u["salt"] = new_salt
@@ -871,7 +878,6 @@ st.session_state.last_activity = now_ts
 store = st.session_state.store
 store.setdefault("transactions", [])
 
-# Secret Admin Portal Check (supports ADMIN_QUERY_KEY in secrets, fallback to ?admin=1)
 qp = st.query_params
 try:
     configured_admin_key = str(st.secrets.get("ADMIN_QUERY_KEY", "")).strip()
@@ -1023,7 +1029,11 @@ with st.sidebar:
             st.divider()
             st.subheader("+ ပွဲသစ်ထည့်")
             with st.form("add_custom_match_form", clear_on_submit=True):
-                c_league = st.selectbox("ပြိုင်ပွဲ", ["PL", "PD", "BL1", "SA", "CL", "OTHER"])
+                c_league = st.selectbox(
+                    "ပြိုင်ပွဲ",
+                    CUSTOM_LEAGUE_CODES,
+                    format_func=lambda k: f"{k} — {LEAGUES.get(k, k)}",
+                )
                 c_home = st.text_input("အိမ်ရှင်အသင်း")
                 c_away = st.text_input("ဧည့်သည်အသင်း")
                 c_date = st.date_input("ရက်စွဲ (MMT)", value=datetime.now(MMT_TZ).date())
@@ -1130,7 +1140,11 @@ with tab1:
 
     col_f1, col_f2, col_f3 = st.columns([2, 1.5, 1])
     with col_f1:
-        selected_league = st.selectbox("လိဂ်ရွေးချယ်ရန်", list(LEAGUES.keys()), format_func=lambda k: LEAGUES[k])
+        selected_league = st.selectbox(
+            "လိဂ်ရွေးချယ်ရန်",
+            list(LEAGUES.keys()),
+            format_func=lambda k: LEAGUES[k] if k in ("ALL", "OTHER") else f"{k} — {LEAGUES[k]}",
+        )
     with col_f2:
         date_filter = st.selectbox(
             "ရက်စွဲ",
@@ -1150,7 +1164,9 @@ with tab1:
 
     filtered = []
     for m in all_matches:
-        code = m.get("competition", {}).get("code", "OTHER")
+        code = (m.get("competition", {}).get("code") or "OTHER").upper()
+        if code not in LEAGUES:
+            code = "OTHER"
         if selected_league != "ALL" and code != selected_league:
             continue
         m_date_key, _, _ = to_mmt(m["utcDate"])
@@ -1696,7 +1712,6 @@ else:
                         if tx.get("note"):
                             st.caption(f"📝 မှတ်ချက်: {tx['note']}")
 
-                        # Lock status transitions once APPROVED or REJECTED to prevent tampering
                         if st_val == "PENDING":
                             b1, b2 = st.columns(2)
                             if b1.button("✅ အတည်ပြုမည် (Approve)", key=f"app_tx_{tx_id}", use_container_width=True):
