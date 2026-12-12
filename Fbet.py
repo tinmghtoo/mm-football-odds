@@ -112,6 +112,8 @@ SESSION_TIMEOUT_SEC = 7200
 BET_CUTOFF_MINUTES = 10
 MIN_DEPOSIT_MMK = 5000
 MIN_WITHDRAW_MMK = 10000
+USER_SLIP_HISTORY_LIMIT = 20
+ADMIN_SLIP_HISTORY_LIMIT = 100
 
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
@@ -788,6 +790,8 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
                 width: 100%;
                 max-width: 780px;
                 margin: 0 auto;
+                page-break-inside: avoid;
+                break-inside: avoid;
             }}
             .top-bar {{
                 display: flex;
@@ -872,14 +876,19 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
                 .print-btn {{ width: auto; }}
             }}
             @media print {{
-                html, body {{ padding: 0 !important; }}
-                .slip-box {{ border: 1px solid #000 !important; padding: 8px !important; }}
+                @page {{ margin: 6mm; }}
+                html, body {{ padding: 0 !important; background: #fff !important; }}
+                .slip-box {{
+                    border: 1.5px dashed #000 !important;
+                    padding: 10px !important;
+                    max-width: 100% !important;
+                }}
                 .no-print {{ display: none !important; }}
             }}
         </style>
     </head>
     <body>
-        <div class="slip-box">
+        <div id="printable-slip" class="slip-box">
             <div class="top-bar">
                 <div>
                     <h3>🎫 {safe_title}</h3>
@@ -907,9 +916,45 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
                 <tbody>{legs_rows}</tbody>
             </table>
             <div class="no-print" style="margin-top: 10px;">
-                <button class="print-btn" onclick="window.print()">🖨️ Print ထုတ်မည်</button>
+                <button class="print-btn" onclick="printSingleSlip()">🖨️ Print ထုတ်မည်</button>
             </div>
         </div>
+        <script>
+            function printSingleSlip() {{
+                var slipEl = document.getElementById("printable-slip");
+                var win = window.open("", "_blank", "width=600,height=750");
+                if (win) {{
+                    win.document.open();
+                    win.document.write(
+                        "<!DOCTYPE html><html><head><meta charset='utf-8'>" +
+                        "<meta name='viewport' content='width=device-width, initial-scale=1.0'>" +
+                        "<title>" + {json.dumps(slip_title)} + "</title>" +
+                        "<style>" +
+                        "* {{ box-sizing: border-box; }}" +
+                        "body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; margin: 10px; color: #111; background: #fff; }}" +
+                        ".slip-box {{ border: 1.5px dashed #222; border-radius: 8px; padding: 12px; max-width: 760px; margin: 0 auto; }}" +
+                        ".top-bar {{ display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }}" +
+                        ".contact-note {{ background: #fef3c7; border: 1px solid #f59e0b; color: #78350f; padding: 8px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600; }}" +
+                        "h3 {{ margin: 0 0 4px 0; font-size: 15px; }}" +
+                        ".meta {{ font-size: 12px; line-height: 1.5; color: #333; }}" +
+                        "table {{ width: 100%; border-collapse: collapse; margin-top: 8px; table-layout: fixed; }}" +
+                        "th, td {{ border-bottom: 1px solid #e5e7eb; padding: 6px 4px; font-size: 11.5px; text-align: left; word-break: break-word; }}" +
+                        "th {{ background: #f8fafc; font-weight: 700; }}" +
+                        ".col-num {{ width: 26px; }}" +
+                        ".col-score {{ width: 56px; text-align: center; }}" +
+                        ".col-status {{ width: 78px; text-align: right; }}" +
+                        "@media print {{ @page {{ margin: 6mm; }} }}" +
+                        "</style></head><body>" +
+                        slipEl.outerHTML.replace(/<div class="no-print"[\\s\\S]*?<\\/div>/i, "") +
+                        "<script>window.onload = function() {{ setTimeout(function() {{ window.print(); }}, 150); }};<\\/script>" +
+                        "</body></html>"
+                    );
+                    win.document.close();
+                }} else {{
+                    window.print();
+                }}
+            }}
+        </script>
     </body>
     </html>
     """
@@ -1255,7 +1300,6 @@ with tab1:
                 )
 
                 c_h, c_vs, c_a = st.columns([5, 1, 5])
-                # ၁၀ မိနစ်အလို ပိတ်ပြီးသည်နှင့် User ရော Admin ပါ အပေါ်ကြေး စတား (⭐) ကို ဖျောက်သည်
                 fav_home = " ⭐" if (not bet_closed and odds and odds.get("favorite") == "HOME") else ""
                 fav_away = " ⭐" if (not bet_closed and odds and odds.get("favorite") == "AWAY") else ""
                 c_h.markdown(f'<div class="team-name team-name-home">{html.escape(home)}{fav_home}</div>', unsafe_allow_html=True)
@@ -1265,10 +1309,8 @@ with tab1:
                     c_vs.markdown('<div class="vs-text">VS</div>', unsafe_allow_html=True)
                 c_a.markdown(f'<div class="team-name team-name-away">{html.escape(away)}{fav_away}</div>', unsafe_allow_html=True)
 
-                # ၁၀ မိနစ်အလို ပိတ်ပြီးသည်နှင့် User ရော Admin ပါ ကြေးဖျောက်ပြီး ရလဒ်ကိုသာ ပြသသည်
                 render_match_status_or_odds(odds, score_pair, bet_closed, closed_reason)
 
-                # ---------- User Betting Section ----------
                 if not st.session_state.is_admin:
                     if not bet_closed:
                         if not current_user:
@@ -1366,7 +1408,6 @@ with tab1:
                                             st.toast(f"{home} vs {away} မောင်းထဲ ထည့်ပြီးပါပြီ")
                                             st.rerun()
 
-                # ---------- Admin Section (၁၀ မိနစ်အလိုပိတ်ပြီးပါက ကြေးပြင်မည်ကို လုံးဝပိတ်သည်) ----------
                 if st.session_state.is_admin:
                     if not bet_closed:
                         exp_title = "✏️ ကြေးပြင်မည် & ရလဒ်ထည့်မည်" if is_custom_match else "✏️ ကြေးပြင်မည်"
@@ -1411,7 +1452,6 @@ with tab1:
                                         save_store(store)
                                         st.rerun()
                     elif is_custom_match:
-                        # ကြေးပိတ်ပြီးနောက် Custom ပွဲအတွက် ရလဒ် (Score) ကိုသာ ထည့်ခွင့်ပေးသည်
                         with st.expander("⚽ ရလဒ် (Score) ထည့်မည်"):
                             with st.form(f"edit_res_only_{mid}"):
                                 r_chk = st.checkbox("ပွဲပြီးဆုံးပြီ (ရလဒ် အတည်ပြုမည်)", value=(score_pair is not None))
@@ -1434,10 +1474,10 @@ with tab1:
                         save_store(store)
                         st.rerun()
 
-# ---------- Tab 2: Bet Slips ----------
+# ---------- Tab 2: Bet Slips (User: max 20, no delete | Admin: max 100) ----------
 if not st.session_state.is_admin:
     with tab2:
-        st.subheader("🎫 ကျွန်ုပ်၏ စလစ်များ")
+        st.subheader(f"🎫 ကျွန်ုပ်၏ စလစ်များ (နောက်ဆုံး {USER_SLIP_HISTORY_LIMIT} စောင်)")
         if not current_user:
             st.info("စလစ်ကြည့်ရန် Login ဝင်ပါ။")
         else:
@@ -1447,6 +1487,7 @@ if not st.session_state.is_admin:
                 and s.get("legs")
             ]
             my_slips.sort(key=lambda x: x["picked_at"], reverse=True)
+            my_slips = my_slips[:USER_SLIP_HISTORY_LIMIT]
 
             single_evaluated = [
                 (s, evaluate_slip(s, matches_lookup, store.get("results", {})))
@@ -1469,21 +1510,9 @@ if not st.session_state.is_admin:
                         title_txt = f"Single Bet #{idx} — {format_matchup_plain(lg)}"
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
-                            height=300,
+                            height=280,
                             scrolling=True,
                         )
-                        lg_mid = str(lg.get("match_id", ""))
-                        lg_closed = is_betting_closed(matches_lookup.get(lg_mid), lg_mid, store.get("results", {}), BET_CUTOFF_MINUTES)[0]
-                        if not ev["is_finished"] and not lg_closed and st.button(
-                            f"🗑️ Single Bet #{idx} ဖျက်မည်",
-                            key=f"u_del_sgl_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}",
-                        ):
-                            store["slips"] = [
-                                x for x in store["slips"]
-                                if not (x.get("slip_id") == raw_s.get("slip_id") and x["picked_at"] == raw_s["picked_at"])
-                            ]
-                            save_store(store)
-                            st.rerun()
 
                 st.divider()
 
@@ -1493,29 +1522,15 @@ if not st.session_state.is_admin:
                 else:
                     for idx, (raw_s, ev) in enumerate(acc_evaluated, start=1):
                         title_txt = f"မောင်း #{idx} — {len(ev['legs'])} ပွဲ"
-                        box_height = min(560, 265 + len(ev["legs"]) * 44)
+                        box_height = min(560, 250 + len(ev["legs"]) * 44)
                         components.html(
                             build_individual_slip_html(current_user, raw_s, ev, title_txt),
                             height=box_height,
                             scrolling=True,
                         )
-                        any_leg_closed = any(
-                            is_betting_closed(matches_lookup.get(str(x.get("match_id", ""))), str(x.get("match_id", "")), store.get("results", {}), BET_CUTOFF_MINUTES)[0]
-                            for x in ev["legs"]
-                        )
-                        if not ev["is_finished"] and not any_leg_closed and st.button(
-                            f"🗑️ မောင်း #{idx} ဖျက်မည်",
-                            key=f"u_del_acc_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}",
-                        ):
-                            store["slips"] = [
-                                x for x in store["slips"]
-                                if not (x.get("slip_id") == raw_s.get("slip_id") and x["picked_at"] == raw_s["picked_at"])
-                            ]
-                            save_store(store)
-                            st.rerun()
 else:
     with tab2:
-        st.subheader("📋 စလစ်များ")
+        st.subheader(f"📋 စလစ်များ (အများဆုံး {ADMIN_SLIP_HISTORY_LIMIT} စောင်)")
         slips = [s for s in store.get("slips", []) if s.get("legs")]
         if not slips:
             st.info("စလစ် မရှိသေးပါ။")
@@ -1528,7 +1543,10 @@ else:
                 s for s in slips
                 if user_filter == "ALL" or (s.get("username") or "unknown") == user_filter
             ]
-            for raw_s in sorted(shown_slips, key=lambda x: x["picked_at"], reverse=True):
+            shown_slips.sort(key=lambda x: x["picked_at"], reverse=True)
+            shown_slips = shown_slips[:ADMIN_SLIP_HISTORY_LIMIT]
+
+            for raw_s in shown_slips:
                 ev = evaluate_slip(raw_s, matches_lookup, store.get("results", {}))
                 mode_lbl = "🎲 မောင်း" if ev["bet_mode"] == "ACCUMULATOR" else "1️⃣ Single"
                 with st.container(border=True):
