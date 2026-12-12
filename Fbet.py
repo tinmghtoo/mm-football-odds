@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -106,6 +108,110 @@ st.markdown("""
 MMT_TZ = ZoneInfo("Asia/Yangon")
 SHEET_CHUNK_SIZE = 45000
 PAYMENT_ACCOUNTS_TEXT = "KPay / WavePay: 09955015901 (TMH)"
+PBKDF2_ITERATIONS = 120_000
+SESSION_TIMEOUT_SEC = 7200  # 2 hours inactivity timeout
+
+
+# ---------- Security: Hashing, Rate Limiting & Validation ----------
+def hash_secret_pbkdf2(secret_val: str, salt: str | None = None) -> tuple[str, str]:
+    if salt is None:
+        salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        secret_val.encode("utf-8"),
+        salt.encode("utf-8"),
+        PBKDF2_ITERATIONS,
+    )
+    return salt, dk.hex()
+
+
+def verify_secret_pbkdf2(secret_val: str, salt: str, expected_hash: str) -> bool:
+    if not isinstance(secret_val, str) or not isinstance(salt, str) or not isinstance(expected_hash, str):
+        return False
+    if not secret_val or not salt or not expected_hash:
+        return False
+    _, actual_hash = hash_secret_pbkdf2(secret_val, salt)
+    return hmac.compare_digest(actual_hash, expected_hash)
+
+
+def verify_legacy_sha256(password: str, salt: str, expected_hash: str) -> bool:
+    if not password or not salt or not expected_hash:
+        return False
+    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, expected_hash)
+
+
+def is_rate_limited(bucket_key: str, max_attempts: int = 5, window_sec: int = 120) -> tuple[bool, int]:
+    now = time.time()
+    attempts = st.session_state.setdefault("rate_limits", {}).setdefault(bucket_key, [])
+    recent = [ts for ts in attempts if now - ts < window_sec]
+    st.session_state["rate_limits"][bucket_key] = recent
+    if len(recent) >= max_attempts:
+        retry_after = max(1, int(window_sec - (now - recent[0])))
+        return True, retry_after
+    return False, 0
+
+
+def record_failed_attempt(bucket_key: str) -> None:
+    st.session_state.setdefault("rate_limits", {}).setdefault(bucket_key, []).append(time.time())
+
+
+def clear_failed_attempts(bucket_key: str) -> None:
+    st.session_state.setdefault("rate_limits", {}).pop(bucket_key, None)
+
+
+def is_valid_username(username: str) -> bool:
+    return bool(re.match(r"^[a-z0-9_]{3,24}$", username or ""))
+
+
+def is_valid_mm_phone(phone: str) -> bool:
+    clean = re.sub(r"[\s\-]", "", phone or "")
+    return bool(re.match(r"^(09|\+?959)\d{7,9}$", clean))
+
+
+def verify_and_upgrade_admin_pin(store: dict, pin_input: str) -> bool:
+    if not isinstance(pin_input, str) or not pin_input:
+        return False
+
+    pin_salt = store.get("pin_salt") or ""
+    pin_hash = store.get("pin_hash") or ""
+    if pin_salt and pin_hash:
+        return verify_secret_pbkdf2(pin_input, pin_salt, pin_hash)
+
+    # Legacy plain PIN migration
+    legacy_pin = str(store.get("pin") or "1234")
+    if hmac.compare_digest(pin_input, legacy_pin):
+        new_salt, new_hash = hash_secret_pbkdf2(pin_input)
+        store["pin_salt"] = new_salt
+        store["pin_hash"] = new_hash
+        store.pop("pin", None)
+        save_store(store)
+        return True
+    return False
+
+
+def set_new_admin_pin(store: dict, new_pin: str) -> None:
+    new_salt, new_hash = hash_secret_pbkdf2(new_pin)
+    store["pin_salt"] = new_salt
+    store["pin_hash"] = new_hash
+    store.pop("pin", None)
+    save_store(store)
+
+
+def is_duplicate_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
+    clean_ref = re.sub(r"\s+", "", ref_no or "").lower()
+    if not clean_ref or clean_ref == "-":
+        return False
+    for tx in store.get("transactions", []):
+        if (
+            isinstance(tx, dict)
+            and tx.get("tx_type") == "DEPOSIT"
+            and (tx.get("method") or "").strip().lower() == (method or "").strip().lower()
+            and re.sub(r"\s+", "", tx.get("ref_no") or "").lower() == clean_ref
+            and tx.get("status") in ("PENDING", "APPROVED")
+        ):
+            return True
+    return False
 
 
 # ---------- Google Sheets Client ----------
@@ -166,8 +272,11 @@ DEMO_MATCHES = [
     },
 ]
 
+_INIT_PIN_SALT, _INIT_PIN_HASH = hash_secret_pbkdf2("1234")
+
 DEFAULT_STORE = {
-    "pin": "1234",
+    "pin_salt": _INIT_PIN_SALT,
+    "pin_hash": _INIT_PIN_HASH,
     "odds": {
         "demo-1": {
             "favorite": "HOME",
@@ -364,7 +473,6 @@ def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> di
         float(t.get("amount", 0) or 0)
         for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "PENDING"
     )
-    # Deduct both APPROVED and PENDING withdrawals so user cannot double-withdraw
     reserved_withdraw = sum(
         float(t.get("amount", 0) or 0)
         for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") in ("APPROVED", "PENDING")
@@ -394,41 +502,29 @@ def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> di
     }
 
 
-# ---------- Auth & Password Helpers ----------
-def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
-    if salt is None:
-        salt = os.urandom(16).hex()
-    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
-    return salt, digest
-
-
-def verify_password(password: str, salt: str, expected_hash: str) -> bool:
-    if not isinstance(password, str) or not isinstance(salt, str) or not isinstance(expected_hash, str):
-        return False
-    if not salt or not expected_hash:
-        return False
-    _, digest = hash_password(password, salt)
-    return hmac.compare_digest(digest, expected_hash)
-
-
+# ---------- User Auth Helpers (PBKDF2 + Legacy Auto-Upgrade) ----------
 def register_user(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
     clean_user = (username or "").strip().lower()
-    if len(clean_user) < 3:
-        return False, "Username အနည်းဆုံး ၃ လုံး ရှိရပါမည်။"
-    if len(password or "") < 4:
-        return False, "Password အနည်းဆုံး ၄ လုံး ရှိရပါမည်။"
+    if not is_valid_username(clean_user):
+        return False, "Username သည် အင်္ဂလိပ်စာလုံးအသေး၊ ဂဏန်း သို့မဟုတ် _ ဖြင့် ၃ လုံးမှ ၂၄ လုံးအတွင်း ဖြစ်ရပါမည်။"
+    if len(password or "") < 6:
+        return False, "Password အနည်းဆုံး ၆ လုံး ရှိရပါမည်။"
+    clean_phone = (phone or "").strip()
+    if clean_phone and not is_valid_mm_phone(clean_phone):
+        return False, "ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ (ဥပမာ - 09xxxxxxxxx)။"
 
     users = store.setdefault("users", [])
     if any((u.get("username") or "").lower() == clean_user for u in users if isinstance(u, dict)):
         return False, "ဤ Username ဖြင့် Register လုပ်ထားပြီးသား ဖြစ်ပါသည်။"
 
-    salt, pw_hash = hash_password(password)
+    salt, pw_hash = hash_secret_pbkdf2(password)
     new_user = {
         "id": f"usr-{int(datetime.now().timestamp() * 1000)}",
         "username": clean_user,
-        "full_name": (full_name or "").strip() or clean_user,
-        "phone": (phone or "").strip(),
+        "full_name": (full_name or "").strip()[:50] or clean_user,
+        "phone": clean_phone,
         "status": "active",
+        "hash_algo": "pbkdf2_sha256",
         "salt": salt,
         "password_hash": pw_hash,
         "created_at": datetime.now(MMT_TZ).isoformat(),
@@ -448,10 +544,22 @@ def authenticate_user(store: dict, username: str, password: str) -> tuple[dict |
                 return None, "ဤ Account ကို Admin မှ ယာယီပိတ်ထားပါသည်။"
             salt_val = u.get("salt") or ""
             hash_val = u.get("password_hash") or ""
-            if verify_password(password, salt_val, hash_val):
-                return u, "Login အောင်မြင်ပါသည်။"
-            return None, "Password မှားယွင်းနေပါသည်။"
-    return None, "User မရှိသေးပါ။ Register အရင်သွင်းပါ။"
+            algo = u.get("hash_algo") or "legacy_sha256"
+
+            if algo == "pbkdf2_sha256":
+                if verify_secret_pbkdf2(password, salt_val, hash_val):
+                    return u, "Login အောင်မြင်ပါသည်။"
+            else:
+                if verify_legacy_sha256(password, salt_val, hash_val):
+                    # Auto-upgrade legacy SHA-256 hash to PBKDF2
+                    new_salt, new_hash = hash_secret_pbkdf2(password)
+                    u["hash_algo"] = "pbkdf2_sha256"
+                    u["salt"] = new_salt
+                    u["password_hash"] = new_hash
+                    save_store(store)
+                    return u, "Login အောင်မြင်ပါသည်။"
+            return None, "Username သို့မဟုတ် Password မှားယွင်းနေပါသည်။"
+    return None, "Username သို့မဟုတ် Password မှားယွင်းနေပါသည်။"
 
 
 # ---------- Google Sheets Store Helpers ----------
@@ -468,8 +576,7 @@ def load_store() -> dict:
                 chunks.sort(key=lambda x: x[0])
                 raw_json = "".join(c[1] for c in chunks)
                 data = json.loads(raw_json)
-                return {
-                    "pin": data.get("pin", "1234"),
+                loaded = {
                     "odds": data.get("odds", {}),
                     "results": data.get("results", {}),
                     "custom_matches": data.get("custom_matches", []),
@@ -477,6 +584,14 @@ def load_store() -> dict:
                     "users": data.get("users", []),
                     "transactions": data.get("transactions", []),
                 }
+                if data.get("pin_salt") and data.get("pin_hash"):
+                    loaded["pin_salt"] = data["pin_salt"]
+                    loaded["pin_hash"] = data["pin_hash"]
+                else:
+                    s_val, h_val = hash_secret_pbkdf2(str(data.get("pin") or "1234"))
+                    loaded["pin_salt"] = s_val
+                    loaded["pin_hash"] = h_val
+                return loaded
     except Exception as e:
         st.error(f"Google Sheet ဖတ်မရပါ: {e}")
 
@@ -581,8 +696,8 @@ def render_match_status_or_odds(odds: dict | None, score_pair: tuple[int, int] |
     if not odds:
         st.caption("လောင်းကြေး မထည့်ရသေးပါ")
         return
-    body = odds.get("body") or "-"
-    total = odds.get("total") or "-"
+    body = html.escape(str(odds.get("body") or "-"))
+    total = html.escape(str(odds.get("total") or "-"))
     st.markdown(
         f'<span class="odds-badge">ဘော်ဒီ: {body}</span>'
         f'<span class="odds-badge odds-badge-total">Over / Under: {total}</span>',
@@ -593,18 +708,23 @@ def render_match_status_or_odds(odds: dict | None, score_pair: tuple[int, int] |
 
 
 def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title: str) -> str:
-    picked_str = datetime.fromisoformat(raw_slip["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
-    slip_code = raw_slip.get("slip_id", "-")
+    picked_str = html.escape(
+        datetime.fromisoformat(raw_slip["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p MMT")
+    )
+    slip_code = html.escape(str(raw_slip.get("slip_id", "-")))
+    safe_title = html.escape(slip_title)
+    safe_full_name = html.escape(str(user.get("full_name") or user.get("username") or ""))
+    safe_username = html.escape(str(user.get("username") or ""))
 
     legs_rows = ""
     for l_idx, lg in enumerate(ev["legs"], start=1):
         legs_rows += f"""
         <tr>
             <td>{l_idx}</td>
-            <td class="matchup-plain">{format_matchup_plain(lg)}</td>
-            <td>{format_leg_summary(lg)}</td>
-            <td style="text-align:center;">{lg['score_txt']}</td>
-            <td style="text-align:right;">{lg['status_lbl']}</td>
+            <td class="matchup-plain">{html.escape(format_matchup_plain(lg))}</td>
+            <td>{html.escape(format_leg_summary(lg))}</td>
+            <td style="text-align:center;">{html.escape(str(lg['score_txt']))}</td>
+            <td style="text-align:right;">{html.escape(str(lg['status_lbl']))}</td>
         </tr>
         """
 
@@ -690,16 +810,16 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
         <div class="slip-box">
             <div class="top-bar">
                 <div>
-                    <h3>🎫 {slip_title}</h3>
+                    <h3>🎫 {safe_title}</h3>
                     <div class="meta">
                         Slip ID: <strong>{slip_code}</strong><br>
-                        User: <strong>{user.get('full_name') or user.get('username')}</strong> (@{user.get('username')})<br>
+                        User: <strong>{safe_full_name}</strong> (@{safe_username})<br>
                         တင်ချိန်: {picked_str}<br>
                         {amount_summary_html}
                     </div>
                 </div>
                 <div class="contact-note">
-                    {PAYMENT_ACCOUNTS_TEXT} | Telegram/Viber - 09666809166 သို့ ဆက်သွယ်နိုင်ပါသည်
+                    {html.escape(PAYMENT_ACCOUNTS_TEXT)} | Telegram/Viber - 09666809166 သို့ ဆက်သွယ်နိုင်ပါသည်
                 </div>
             </div>
             <table>
@@ -723,7 +843,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
     """
 
 
-# ---------- Session Init ----------
+# ---------- Session Init & Activity Timeout ----------
 if "store" not in st.session_state:
     st.session_state.store = load_store()
 if "is_admin" not in st.session_state:
@@ -732,17 +852,37 @@ if "current_user" not in st.session_state:
     st.session_state.current_user = None
 if "acc_cart" not in st.session_state:
     st.session_state.acc_cart = []
+if "last_activity" not in st.session_state:
+    st.session_state.last_activity = time.time()
 if "api_key" not in st.session_state:
     try:
         st.session_state.api_key = st.secrets.get("FOOTBALL_DATA_API_KEY", "")
     except Exception:
         st.session_state.api_key = ""
 
+now_ts = time.time()
+if (st.session_state.is_admin or st.session_state.current_user) and (now_ts - st.session_state.last_activity > SESSION_TIMEOUT_SEC):
+    st.session_state.is_admin = False
+    st.session_state.current_user = None
+    st.session_state.acc_cart = []
+    st.warning("⏱️ လုံခြုံရေးအရ အချိန်ကြာမြင့်စွာ အသုံးမပြုသဖြင့် Session အလိုအလျောက် ထွက်လိုက်ပါသည်။ ပြန်လည် Login ဝင်ပါ။")
+st.session_state.last_activity = now_ts
+
 store = st.session_state.store
 store.setdefault("transactions", [])
 
+# Secret Admin Portal Check (supports ADMIN_QUERY_KEY in secrets, fallback to ?admin=1)
 qp = st.query_params
-show_admin_portal = st.session_state.is_admin or (qp.get("admin") == "1") or (qp.get("mode") == "staff")
+try:
+    configured_admin_key = str(st.secrets.get("ADMIN_QUERY_KEY", "")).strip()
+except Exception:
+    configured_admin_key = ""
+
+if configured_admin_key:
+    provided_k = str(qp.get("k") or "")
+    show_admin_portal = st.session_state.is_admin or (bool(provided_k) and hmac.compare_digest(provided_k, configured_admin_key))
+else:
+    show_admin_portal = st.session_state.is_admin or (qp.get("admin") == "1") or (qp.get("mode") == "staff")
 
 if st.session_state.current_user:
     matched_u = next(
@@ -756,7 +896,7 @@ if st.session_state.current_user:
 
 current_user = st.session_state.current_user
 
-# ---------- Load Matches Early (needed for Wallet Balance calculation) ----------
+# ---------- Load Matches Early ----------
 if st.session_state.api_key:
     api_matches, api_err = fetch_api_matches(st.session_state.api_key)
     matches_source = DEMO_MATCHES if api_err else api_matches
@@ -767,7 +907,6 @@ else:
 all_matches = store["custom_matches"] + matches_source
 matches_lookup = {str(m["id"]): m for m in all_matches}
 
-# Clean any finished matches out of accumulator cart
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
     if not is_match_finished(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))
@@ -779,17 +918,19 @@ st.title("⚽ MM Football Odds & Fixtures")
 st.caption("မြန်မာစံတော်ချိန် (MMT) ပွဲစဉ်၊ ဘော်ဒီ / Over-Under နှင့် မောင်း (Accumulator)")
 
 if current_user and user_wallet and not st.session_state.is_admin:
+    safe_disp_name = html.escape(str(current_user.get("full_name") or current_user["username"]))
+    safe_disp_user = html.escape(str(current_user["username"]))
     st.markdown(
         f"""
         <div class="wallet-banner">
-            <div>👤 <strong>{current_user.get('full_name') or current_user['username']}</strong> (@{current_user['username']})</div>
+            <div>👤 <strong>{safe_disp_name}</strong> (@{safe_disp_user})</div>
             <div>💰 လက်ကျန်ငွေ: <strong>{user_wallet['balance']:,.0f} ကျပ်</strong> (စစ်ဆေးဆဲ ငွေသွင်း: {user_wallet['pending_deposit']:,.0f} ကျပ်)</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-# ---------- Sidebar: User Auth & Hidden Admin Portal ----------
+# ---------- Sidebar: User Auth & Protected Admin Portal ----------
 with st.sidebar:
     st.header("👤 User Account")
     if current_user and user_wallet:
@@ -806,26 +947,37 @@ with st.sidebar:
                 l_user = st.text_input("Username")
                 l_pass = st.text_input("Password", type="password")
                 if st.form_submit_button("Login ဝင်မည်", use_container_width=True):
-                    user_obj, msg = authenticate_user(store, l_user, l_pass)
-                    if user_obj:
-                        st.session_state.current_user = user_obj
-                        st.success(msg)
-                        st.rerun()
+                    blocked, wait_sec = is_rate_limited("user_login", max_attempts=5, window_sec=120)
+                    if blocked:
+                        st.error(f"⛔ Login မှားယွင်းမှု များနေပါသည်။ {wait_sec} စက္ကန့် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
                     else:
-                        st.error(msg)
+                        user_obj, msg = authenticate_user(store, l_user, l_pass)
+                        if user_obj:
+                            clear_failed_attempts("user_login")
+                            st.session_state.current_user = user_obj
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            record_failed_attempt("user_login")
+                            st.error(msg)
 
         with auth_tab2:
             with st.form("user_register_form", clear_on_submit=True):
                 r_name = st.text_input("အမည် (Full Name)")
-                r_user = st.text_input("Username (အနည်းဆုံး ၃ လုံး)")
+                r_user = st.text_input("Username (a-z, 0-9, _ အနည်းဆုံး ၃ လုံး)")
                 r_phone = st.text_input("ဖုန်းနံပါတ် (Optional)")
-                r_pass = st.text_input("Password (အနည်းဆုံး ၄ လုံး)", type="password")
+                r_pass = st.text_input("Password (အနည်းဆုံး ၆ လုံး)", type="password")
                 if st.form_submit_button("Register လုပ်မည်", use_container_width=True):
-                    ok, msg = register_user(store, r_user, r_pass, r_name, r_phone)
-                    if ok:
-                        st.success(msg)
+                    blocked_reg, wait_reg = is_rate_limited("user_register", max_attempts=5, window_sec=300)
+                    if blocked_reg:
+                        st.error(f"⛔ ခဏစောင့်ပြီးမှ ({wait_reg}s) ထပ်မံ Register ပြုလုပ်ပါ။")
                     else:
-                        st.error(msg)
+                        ok, msg = register_user(store, r_user, r_pass, r_name, r_phone)
+                        if ok:
+                            st.success(msg)
+                        else:
+                            record_failed_attempt("user_register")
+                            st.error(msg)
 
     if show_admin_portal:
         st.divider()
@@ -833,10 +985,15 @@ with st.sidebar:
         if not st.session_state.is_admin:
             pin_input = st.text_input("Access PIN", type="password", placeholder="PIN ရိုက်ထည့်ပါ")
             if st.button("ဝင်မည်", use_container_width=True):
-                if pin_input == store["pin"]:
+                blocked_pin, wait_pin = is_rate_limited("admin_pin", max_attempts=5, window_sec=180)
+                if blocked_pin:
+                    st.error(f"⛔ PIN မှားယွင်းမှု များနေပါသည်။ {wait_pin} စက္ကန့် စောင့်ပါ။")
+                elif verify_and_upgrade_admin_pin(store, pin_input):
+                    clear_failed_attempts("admin_pin")
                     st.session_state.is_admin = True
                     st.rerun()
                 else:
+                    record_failed_attempt("admin_pin")
                     st.error("PIN မှားယွင်းနေပါသည်။")
         else:
             st.success("⚡ Admin Mode ဖွင့်ထားပါသည်")
@@ -855,11 +1012,13 @@ with st.sidebar:
                 fetch_api_matches.clear()
                 st.rerun()
 
-            new_pin = st.text_input("Admin PIN အသစ်", placeholder="4 လုံးအထက်")
-            if st.button("PIN ပြောင်းမည်", use_container_width=True) and len(new_pin.strip()) >= 4:
-                store["pin"] = new_pin.strip()
-                save_store(store)
-                st.toast("PIN ပြောင်းပြီးပါပြီ")
+            new_pin = st.text_input("Admin PIN အသစ် (အနည်းဆုံး ၆ လုံး)", placeholder="6 လုံးအထက်", type="password")
+            if st.button("PIN ပြောင်းမည်", use_container_width=True):
+                if len(new_pin.strip()) >= 6:
+                    set_new_admin_pin(store, new_pin.strip())
+                    st.toast("Admin PIN အသစ် (PBKDF2 Encrypted) ပြောင်းပြီးပါပြီ")
+                else:
+                    st.error("လုံခြုံရေးအရ PIN အနည်းဆုံး ၆ လုံး ထားရှိပါ။")
 
             st.divider()
             st.subheader("+ ပွဲသစ်ထည့်")
@@ -941,7 +1100,14 @@ with tab1:
                     )
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.form_submit_button("✅ မောင်းစလစ် အတည်ပြုမည်", use_container_width=True):
-                        if float(acc_stake) > user_wallet["balance"]:
+                        fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
+                        any_cart_finished = any(
+                            is_match_finished(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))
+                            for x in st.session_state.acc_cart
+                        )
+                        if any_cart_finished:
+                            st.error("⚠️ မောင်းထဲမှ ပွဲတစ်ပွဲ ပြီးဆုံးသွားပြီ ဖြစ်ပါသည်။")
+                        elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
                             st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
                         else:
                             store["slips"].append({
@@ -1021,16 +1187,15 @@ with tab1:
                 c_h, c_vs, c_a = st.columns([5, 1, 5])
                 fav_home = " ⭐" if (not finished and odds and odds.get("favorite") == "HOME") else ""
                 fav_away = " ⭐" if (not finished and odds and odds.get("favorite") == "AWAY") else ""
-                c_h.markdown(f'<div class="team-name team-name-home">{home}{fav_home}</div>', unsafe_allow_html=True)
+                c_h.markdown(f'<div class="team-name team-name-home">{html.escape(home)}{fav_home}</div>', unsafe_allow_html=True)
                 if score_pair is not None:
                     c_vs.markdown(f'<div class="vs-text"><b>{score_pair[0]} : {score_pair[1]}</b></div>', unsafe_allow_html=True)
                 else:
                     c_vs.markdown('<div class="vs-text">VS</div>', unsafe_allow_html=True)
-                c_a.markdown(f'<div class="team-name team-name-away">{away}{fav_away}</div>', unsafe_allow_html=True)
+                c_a.markdown(f'<div class="team-name team-name-away">{html.escape(away)}{fav_away}</div>', unsafe_allow_html=True)
 
                 render_match_status_or_odds(odds, score_pair, finished)
 
-                # User Bet Selection: blocked for finished matches
                 if not st.session_state.is_admin:
                     if finished:
                         st.caption("🏁 ပြီးဆုံးသွားသော ပွဲဖြစ်၍ လောင်းကြေး ထည့်သွင်း၍ မရပါ။")
@@ -1101,7 +1266,10 @@ with tab1:
                                 )
                                 st.caption(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{single_stake * 2:,.0f}**")
                                 if st.button("1️⃣ Single Bet တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
-                                    if float(single_stake) > user_wallet["balance"]:
+                                    fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
+                                    if is_match_finished(m, mid, store.get("results", {})):
+                                        st.error("⚠️ ဤပွဲ ပြီးဆုံးသွားပြီ ဖြစ်ပါသည်။")
+                                    elif float(single_stake) <= 0 or float(single_stake) > fresh_wallet["balance"]:
                                         st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
                                     else:
                                         store["slips"].append({
@@ -1315,11 +1483,6 @@ else:
                         save_store(store)
                         st.rerun()
 
-            if st.button("🗑️ စလစ်အားလုံး ရှင်းမည်", use_container_width=True):
-                store["slips"] = []
-                save_store(store)
-                st.rerun()
-
 # ---------- Tab 3: KPay / Wave Transactions (User & Admin) ----------
 if not st.session_state.is_admin:
     with tab3:
@@ -1337,7 +1500,6 @@ if not st.session_state.is_admin:
 
             tx_col1, tx_col2 = st.columns(2)
 
-            # Deposit Form
             with tx_col1:
                 with st.container(border=True):
                     st.markdown("### 📥 ငွေသွင်းရန် (Deposit)")
@@ -1349,8 +1511,13 @@ if not st.session_state.is_admin:
                         dep_ref = st.text_input("Transaction ID / ပြေစာနံပါတ် (နောက်ဆုံး ၆ လုံး)", placeholder="ဥပမာ - 123456")
                         dep_note = st.text_input("မှတ်ချက် (Optional)")
                         if st.form_submit_button("✅ ငွေသွင်းစာရင်း တင်မည်", use_container_width=True):
-                            if not dep_sender_name.strip() or not dep_ref.strip():
-                                st.error("ငွေလွှဲသူ အမည် နှင့် Transaction ID နံပါတ် မဖြစ်မနေ ထည့်သွင်းပါ။")
+                            clean_ref = re.sub(r"\s+", "", dep_ref or "")
+                            if not dep_sender_name.strip() or len(clean_ref) < 4:
+                                st.error("ငွေလွှဲသူ အမည် နှင့် Transaction ID နံပါတ် (အနည်းဆုံး ၄ လုံး) မှန်ကန်စွာ ထည့်သွင်းပါ။")
+                            elif dep_sender_phone.strip() and not is_valid_mm_phone(dep_sender_phone):
+                                st.error("ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ။")
+                            elif is_duplicate_deposit_ref(store, dep_method, clean_ref):
+                                st.error("⚠️ ဤ Transaction ID (Ref No.) ဖြင့် ငွေသွင်းစာရင်း တင်ထားပြီးသား ဖြစ်ပါသည်။")
                             else:
                                 store.setdefault("transactions", []).append({
                                     "tx_id": f"DEP-{int(datetime.now().timestamp() * 1000)}",
@@ -1360,10 +1527,10 @@ if not st.session_state.is_admin:
                                     "tx_type": "DEPOSIT",
                                     "method": dep_method,
                                     "amount": float(dep_amount),
-                                    "account_name": dep_sender_name.strip(),
-                                    "account_phone": dep_sender_phone.strip(),
-                                    "ref_no": dep_ref.strip(),
-                                    "note": dep_note.strip(),
+                                    "account_name": dep_sender_name.strip()[:60],
+                                    "account_phone": dep_sender_phone.strip()[:20],
+                                    "ref_no": clean_ref[:40],
+                                    "note": dep_note.strip()[:120],
                                     "status": "PENDING",
                                     "created_at": datetime.now(MMT_TZ).isoformat(),
                                     "updated_at": None,
@@ -1372,7 +1539,6 @@ if not st.session_state.is_admin:
                                 st.success("ငွေသွင်းစာရင်း တင်ပြီးပါပြီ။ Admin စစ်ဆေးအတည်ပြုပြီးပါက လက်ကျန်ငွေထဲ ရောက်ရှိပါမည်။")
                                 st.rerun()
 
-            # Withdraw Form
             with tx_col2:
                 with st.container(border=True):
                     st.markdown("### 📤 ငွေထုတ်ရန် (Withdraw)")
@@ -1383,10 +1549,11 @@ if not st.session_state.is_admin:
                         wd_acc_phone = st.text_input("လက်ခံမည့် ဖုန်းနံပါတ်", value=current_user.get("phone", ""), placeholder="09xxxxxxxxx")
                         wd_note = st.text_input("မှတ်ချက် (Optional)", key="wd_n")
                         if st.form_submit_button("💸 ငွေထုတ်ရန် တောင်းဆိုမည်", use_container_width=True):
-                            if float(wd_amount) > user_wallet["balance"]:
-                                st.error(f"⚠️ လက်ကျန်ငွေ ({user_wallet['balance']:,.0f} ကျပ်) ထက် ပိုထုတ်၍ မရပါ။")
-                            elif not wd_acc_name.strip() or not wd_acc_phone.strip():
-                                st.error("လက်ခံမည့် အကောင့်အမည် နှင့် ဖုန်းနံပါတ် ထည့်သွင်းပါ။")
+                            fresh_w = get_user_wallet_summary(store, current_user, matches_lookup)
+                            if float(wd_amount) > fresh_w["balance"]:
+                                st.error(f"⚠️ လက်ကျန်ငွေ ({fresh_w['balance']:,.0f} ကျပ်) ထက် ပိုထုတ်၍ မရပါ။")
+                            elif not wd_acc_name.strip() or not is_valid_mm_phone(wd_acc_phone):
+                                st.error("လက်ခံမည့် အကောင့်အမည် နှင့် မှန်ကန်သော ဖုန်းနံပါတ် ထည့်သွင်းပါ။")
                             else:
                                 store.setdefault("transactions", []).append({
                                     "tx_id": f"WDR-{int(datetime.now().timestamp() * 1000)}",
@@ -1396,10 +1563,10 @@ if not st.session_state.is_admin:
                                     "tx_type": "WITHDRAW",
                                     "method": wd_method,
                                     "amount": float(wd_amount),
-                                    "account_name": wd_acc_name.strip(),
-                                    "account_phone": wd_acc_phone.strip(),
+                                    "account_name": wd_acc_name.strip()[:60],
+                                    "account_phone": wd_acc_phone.strip()[:20],
                                     "ref_no": "-",
-                                    "note": wd_note.strip(),
+                                    "note": wd_note.strip()[:120],
                                     "status": "PENDING",
                                     "created_at": datetime.now(MMT_TZ).isoformat(),
                                     "updated_at": None,
@@ -1440,12 +1607,10 @@ if not st.session_state.is_admin:
                         if tx.get("note"):
                             st.caption(f"📝 မှတ်ချက်: {tx['note']}")
 else:
-    # Admin Transaction Management Tab
     with tab3:
         st.subheader("💳 User KPay / Wave Transaction များ စီမံရန်")
         all_txs = [t for t in store.get("transactions", []) if isinstance(t, dict)]
 
-        # Admin manual credit / debit adjustment
         with st.expander("➕ Admin မှ User ထံ ငွေတိုက်ရိုက် ထည့်ပေးရန် / နုတ်ယူရန်"):
             users_list = store.get("users", [])
             if not users_list:
@@ -1472,7 +1637,7 @@ else:
                                 "account_name": "Admin",
                                 "account_phone": "-",
                                 "ref_no": "ADMIN-DIRECT",
-                                "note": adj_note.strip(),
+                                "note": adj_note.strip()[:120],
                                 "status": "APPROVED",
                                 "created_at": now_iso,
                                 "updated_at": now_iso,
@@ -1531,27 +1696,25 @@ else:
                         if tx.get("note"):
                             st.caption(f"📝 မှတ်ချက်: {tx['note']}")
 
-                        b1, b2, b3 = st.columns(3)
-                        if st_val != "APPROVED":
+                        # Lock status transitions once APPROVED or REJECTED to prevent tampering
+                        if st_val == "PENDING":
+                            b1, b2 = st.columns(2)
                             if b1.button("✅ အတည်ပြုမည် (Approve)", key=f"app_tx_{tx_id}", use_container_width=True):
                                 for item in store["transactions"]:
-                                    if item.get("tx_id") == tx_id:
+                                    if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                         item["status"] = "APPROVED"
                                         item["updated_at"] = datetime.now(MMT_TZ).isoformat()
                                 save_store(store)
                                 st.rerun()
-                        if st_val != "REJECTED":
                             if b2.button("❌ ငြင်းပယ်မည် (Reject)", key=f"rej_tx_{tx_id}", use_container_width=True):
                                 for item in store["transactions"]:
-                                    if item.get("tx_id") == tx_id:
+                                    if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                         item["status"] = "REJECTED"
                                         item["updated_at"] = datetime.now(MMT_TZ).isoformat()
                                 save_store(store)
                                 st.rerun()
-                        if b3.button("🗑️ ဖျက်မည်", key=f"del_tx_{tx_id}", use_container_width=True):
-                            store["transactions"] = [x for x in store["transactions"] if x.get("tx_id") != tx_id]
-                            save_store(store)
-                            st.rerun()
+                        else:
+                            st.caption(f"🔒 အခြေအနေ အတည်ပြုပြီးဖြစ်၍ ပြင်ဆင်၍ မရပါ ({tx.get('updated_at') or '-'})")
 
 # ---------- Tab 4: Admin User Data Management ----------
 if st.session_state.is_admin and tab4 is not None:
@@ -1564,7 +1727,7 @@ if st.session_state.is_admin and tab4 is not None:
                 au_name = st.text_input("အမည်")
                 au_user = st.text_input("Username")
                 au_phone = st.text_input("ဖုန်းနံပါတ်")
-                au_pass = st.text_input("Password", type="password")
+                au_pass = st.text_input("Password (အနည်းဆုံး ၆ လုံး)", type="password")
                 if st.form_submit_button("User ထည့်မည်", use_container_width=True):
                     ok, msg = register_user(store, au_user, au_pass, au_name, au_phone)
                     if ok:
@@ -1603,16 +1766,17 @@ if st.session_state.is_admin and tab4 is not None:
                         st.rerun()
 
                     with act2.popover("🔑 Reset Pass"):
-                        new_pw = st.text_input("Password အသစ်", key=f"npw_{uid}", type="password")
+                        new_pw = st.text_input("Password အသစ် (၆ လုံးအထက်)", key=f"npw_{uid}", type="password")
                         if st.button("ပြောင်းမည်", key=f"save_pw_{uid}"):
-                            if len(new_pw.strip()) >= 4:
-                                salt, pwhash = hash_password(new_pw.strip())
+                            if len(new_pw.strip()) >= 6:
+                                salt, pwhash = hash_secret_pbkdf2(new_pw.strip())
+                                store["users"][idx]["hash_algo"] = "pbkdf2_sha256"
                                 store["users"][idx]["salt"] = salt
                                 store["users"][idx]["password_hash"] = pwhash
                                 save_store(store)
                                 st.success("Password ပြောင်းပြီးပါပြီ။")
                             else:
-                                st.error("အနည်းဆုံး ၄ လုံး ထည့်ပါ။")
+                                st.error("အနည်းဆုံး ၆ လုံး ထည့်ပါ။")
 
                     if act3.button("🗑️ User ဖျက်မည်", key=f"del_usr_{uid}", use_container_width=True):
                         store["users"] = [x for x in store["users"] if x["id"] != uid]
