@@ -114,6 +114,9 @@ MIN_DEPOSIT_MMK = 5000
 MIN_WITHDRAW_MMK = 10000
 USER_SLIP_HISTORY_LIMIT = 20
 ADMIN_SLIP_HISTORY_LIMIT = 100
+MAX_ACC_LEGS = 12
+SINGLE_WIN_FEE_RATE = 0.05  # Single (ဘော်ဒီ/ဂိုးပေါင်း) နိုင်လျှင် 5% ဖြတ်ယူမည်
+ACC_WIN_FEE_RATE = 0.15     # မောင်း (Accumulator) နိုင်လျှင် 15% ဖြတ်ယူမည်
 
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
@@ -300,6 +303,7 @@ DEFAULT_STORE = {
     "results": {},
     "custom_matches": [],
     "slips": [],
+    "bet_ledger": [],  # Admin မှ စလစ်ဖျက်သော်လည်း User လက်ကျန်ငွေ မပြောင်းစေရန် မှတ်တမ်း
     "users": [],
     "transactions": [],
 }
@@ -436,13 +440,20 @@ def is_betting_closed(match: dict | None, mid: str, results_map: dict, cutoff_mi
     return False, ""
 
 
+def get_win_fee_rate(bet_mode: str) -> float:
+    return ACC_WIN_FEE_RATE if bet_mode == "ACCUMULATOR" else SINGLE_WIN_FEE_RATE
+
+
 def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
     legs = slip.get("legs") or []
     stake = float(slip.get("stake", 0) or 0)
     bet_mode = slip.get("bet_mode", "SINGLE")
+    fee_rate = get_win_fee_rate(bet_mode)
+    fee_pct = int(round(fee_rate * 100))
 
     max_possible_mult = round(2.0 ** len(legs), 4) if legs else 0.0
-    max_possible_payout = round(stake * max_possible_mult, 2)
+    max_possible_gross_payout = round(stake * max_possible_mult, 2)
+    max_possible_net_payout = round(max_possible_gross_payout * (1.0 - fee_rate), 2)
 
     leg_details = []
     combined_mult = 1.0
@@ -480,19 +491,48 @@ def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
         final_mult = round(combined_mult, 4)
         overall_status = "WIN" if final_mult > 0 else "LOSE"
 
-    payout = round(stake * final_mult, 2) if final_mult is not None else None
+    if final_mult is not None:
+        gross_payout = round(stake * final_mult, 2)
+        fee_amount = round(gross_payout * fee_rate, 2) if gross_payout > 0 else 0.0
+        net_payout = round(gross_payout - fee_amount, 2)
+    else:
+        gross_payout = None
+        fee_amount = None
+        net_payout = None
+
     is_finished = (overall_status != "PENDING")
     return {
         "bet_mode": bet_mode,
         "stake": stake,
         "legs": leg_details,
         "final_mult": final_mult,
-        "payout": payout,
+        "fee_rate": fee_rate,
+        "fee_pct": fee_pct,
+        "gross_payout": gross_payout,
+        "fee_amount": fee_amount,
+        "payout": net_payout,
         "max_possible_mult": max_possible_mult,
-        "max_possible_payout": max_possible_payout,
+        "max_possible_payout": max_possible_net_payout,
         "overall_status": overall_status,
         "is_finished": is_finished,
     }
+
+
+def record_slip_in_ledger(store: dict, slip_obj: dict) -> None:
+    """Admin မှ စလစ်ကို ဖျက်လိုက်သော်လည်း User လက်ကျန်ငွေ မပြောင်းလဲစေရန် stake မှတ်တမ်း သိမ်းသည်"""
+    ledger = store.setdefault("bet_ledger", [])
+    slip_id = slip_obj.get("slip_id")
+    if any(isinstance(x, dict) and x.get("slip_id") == slip_id for x in ledger):
+        return
+    ledger.append({
+        "slip_id": slip_id,
+        "user_id": slip_obj.get("user_id"),
+        "username": slip_obj.get("username"),
+        "bet_mode": slip_obj.get("bet_mode", "SINGLE"),
+        "legs": list(slip_obj.get("legs") or []),
+        "stake": float(slip_obj.get("stake", 0) or 0),
+        "picked_at": slip_obj.get("picked_at"),
+    })
 
 
 # ---------- User Wallet & KPay/Wave Transaction Calculator ----------
@@ -521,11 +561,18 @@ def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> di
         for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
     )
 
-    u_slips = [
-        s for s in store.get("slips", [])
-        if (s.get("user_id") == uid or s.get("username") == uname) and s.get("legs")
-    ]
-    u_evals = [evaluate_slip(s, matches_lookup, store.get("results", {})) for s in u_slips]
+    # Admin မှ slips ထဲမှ ဖျက်လိုက်သော်လည်း bet_ledger (နှင့် ရှိနေသော slips) မှ stake/payout ကို ဆက်လက်တွက်ချက်သည်
+    ledger_by_id = {}
+    for entry in store.get("bet_ledger", []) or []:
+        if isinstance(entry, dict) and (entry.get("user_id") == uid or entry.get("username") == uname) and entry.get("legs"):
+            ledger_by_id[str(entry.get("slip_id"))] = entry
+    for s in store.get("slips", []) or []:
+        if isinstance(s, dict) and (s.get("user_id") == uid or s.get("username") == uname) and s.get("legs"):
+            sid = str(s.get("slip_id"))
+            if sid not in ledger_by_id:
+                ledger_by_id[sid] = s
+
+    u_evals = [evaluate_slip(s, matches_lookup, store.get("results", {})) for s in ledger_by_id.values()]
     total_staked = sum(e["stake"] for e in u_evals)
     total_payout = sum((e["payout"] or 0.0) for e in u_evals if e["is_finished"])
 
@@ -614,11 +661,27 @@ def load_store() -> dict:
                 chunks.sort(key=lambda x: x[0])
                 raw_json = "".join(c[1] for c in chunks)
                 data = json.loads(raw_json)
+                loaded_slips = data.get("slips", [])
+                loaded_ledger = data.get("bet_ledger", [])
+                if not loaded_ledger and loaded_slips:
+                    loaded_ledger = [
+                        {
+                            "slip_id": s.get("slip_id"),
+                            "user_id": s.get("user_id"),
+                            "username": s.get("username"),
+                            "bet_mode": s.get("bet_mode", "SINGLE"),
+                            "legs": list(s.get("legs") or []),
+                            "stake": float(s.get("stake", 0) or 0),
+                            "picked_at": s.get("picked_at"),
+                        }
+                        for s in loaded_slips if isinstance(s, dict) and s.get("legs")
+                    ]
                 loaded = {
                     "odds": data.get("odds", {}),
                     "results": data.get("results", {}),
                     "custom_matches": data.get("custom_matches", []),
-                    "slips": data.get("slips", []),
+                    "slips": loaded_slips,
+                    "bet_ledger": loaded_ledger,
                     "users": data.get("users", []),
                     "transactions": data.get("transactions", []),
                 }
@@ -737,6 +800,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
     safe_title = html.escape(slip_title)
     safe_full_name = html.escape(str(user.get("full_name") or user.get("username") or ""))
     safe_username = html.escape(str(user.get("username") or ""))
+    fee_pct = ev["fee_pct"]
 
     legs_rows = ""
     for l_idx, lg in enumerate(ev["legs"], start=1):
@@ -753,15 +817,16 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
     if ev["is_finished"]:
         mult_txt = f"{ev['final_mult']:g} ဆ" if ev["final_mult"] is not None else "-"
         pay_txt = f"{ev['payout']:,.0f}" if ev["payout"] is not None else "0"
+        fee_txt = f" ({fee_pct}% ဖြတ်ပြီး)" if (ev["payout"] or 0) > 0 else ""
         amount_summary_html = (
             f"ထည့်ငွေ: <strong>{ev['stake']:,.0f}</strong> | "
             f"ရလဒ်ဆ: <strong>{mult_txt}</strong> | "
-            f"ပြန်ရငွေ: <strong>{pay_txt}</strong>"
+            f"ပြန်ရငွေ: <strong>{pay_txt}</strong>{fee_txt}"
         )
     else:
         amount_summary_html = (
             f"ထည့်ငွေ: <strong>{ev['stake']:,.0f}</strong> | "
-            f"အပြည့်နိုင်လျှင်ရမည်: <strong>{ev['max_possible_payout']:,.0f}</strong> ({ev['max_possible_mult']:g}ဆ)"
+            f"အပြည့်နိုင်လျှင်ရမည် ({fee_pct}% ဖြတ်ပြီး): <strong>{ev['max_possible_payout']:,.0f}</strong>"
         )
 
     return f"""
@@ -987,6 +1052,7 @@ st.session_state.last_activity = now_ts
 
 store = st.session_state.store
 store.setdefault("transactions", [])
+store.setdefault("bet_ledger", [])
 
 qp = st.query_params
 try:
@@ -1026,7 +1092,7 @@ matches_lookup = {str(m["id"]): m for m in all_matches}
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
     if not is_betting_closed(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))[0]
-]
+][:MAX_ACC_LEGS]
 
 user_wallet = get_user_wallet_summary(store, current_user, matches_lookup) if current_user else None
 
@@ -1192,8 +1258,9 @@ else:
 with tab1:
     if not st.session_state.is_admin and current_user and st.session_state.acc_cart:
         cart_full_win_mult = 2.0 ** len(st.session_state.acc_cart)
+        acc_fee_pct = int(round(ACC_WIN_FEE_RATE * 100))
         with st.container(border=True):
-            st.subheader(f"🎲 မောင်းစလစ် ({len(st.session_state.acc_cart)} ပွဲ)")
+            st.subheader(f"🎲 မောင်းစလစ် ({len(st.session_state.acc_cart)}/{MAX_ACC_LEGS} ပွဲ)")
             for idx, leg in enumerate(st.session_state.acc_cart):
                 c_l1, c_l2 = st.columns([4, 1])
                 c_l1.markdown(f"{idx + 1}. {format_matchup_plain(leg)} — `{format_leg_summary(leg)}`")
@@ -1206,7 +1273,8 @@ with tab1:
             else:
                 with st.form("submit_acc_slip_form"):
                     acc_stake = st.number_input("ထည့်ငွေ (ကျပ်)", min_value=100, step=100, value=1000)
-                    st.caption(f"အပြည့်နိုင်လျှင်ရမည်: **{acc_stake * cart_full_win_mult:,.0f} ကျပ်** ({cart_full_win_mult:g} ဆ)")
+                    est_net = round(float(acc_stake) * cart_full_win_mult * (1.0 - ACC_WIN_FEE_RATE), 2)
+                    st.caption(f"အပြည့်နိုင်လျှင်ရမည် ({acc_fee_pct}% ဖြတ်ပြီး): **{est_net:,.0f} ကျပ်**")
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.form_submit_button("✅ မောင်းတင်မည်", use_container_width=True):
                         fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
@@ -1214,12 +1282,14 @@ with tab1:
                             x for x in st.session_state.acc_cart
                             if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))[0]
                         ]
-                        if closed_legs:
+                        if len(st.session_state.acc_cart) > MAX_ACC_LEGS:
+                            st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
+                        elif closed_legs:
                             st.error("ကြေးပိတ်ပြီးသော ပွဲပါဝင်နေပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
                         elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                         else:
-                            store["slips"].append({
+                            acc_slip = {
                                 "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
                                 "user_id": current_user["id"],
                                 "username": current_user["username"],
@@ -1228,7 +1298,9 @@ with tab1:
                                 "legs": list(st.session_state.acc_cart),
                                 "stake": float(acc_stake),
                                 "picked_at": datetime.now(MMT_TZ).isoformat(),
-                            })
+                            }
+                            store["slips"].append(acc_slip)
+                            record_slip_in_ledger(store, acc_slip)
                             save_store(store)
                             st.session_state.acc_cart = []
                             st.success("မောင်းစလစ် တင်ပြီးပါပြီ။")
@@ -1379,7 +1451,7 @@ with tab1:
                                         elif float(single_stake) <= 0 or float(single_stake) > fresh_wallet["balance"]:
                                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                                         else:
-                                            store["slips"].append({
+                                            sgl_slip = {
                                                 "slip_id": f"SGL-{int(datetime.now().timestamp() * 1000)}",
                                                 "user_id": current_user["id"],
                                                 "username": current_user["username"],
@@ -1388,7 +1460,9 @@ with tab1:
                                                 "legs": [leg_payload],
                                                 "stake": float(single_stake),
                                                 "picked_at": datetime.now(MMT_TZ).isoformat(),
-                                            })
+                                            }
+                                            store["slips"].append(sgl_slip)
+                                            record_slip_in_ledger(store, sgl_slip)
                                             save_store(store)
                                             st.success("Single Bet တင်ပြီးပါပြီ။")
                                             st.rerun()
@@ -1402,11 +1476,13 @@ with tab1:
                                         if now_closed:
                                             st.error(now_reason)
                                         else:
-                                            st.session_state.acc_cart = [
-                                                x for x in st.session_state.acc_cart if x["match_id"] != mid
-                                            ] + [leg_payload]
-                                            st.toast(f"{home} vs {away} မောင်းထဲ ထည့်ပြီးပါပြီ")
-                                            st.rerun()
+                                            updated_cart = [x for x in st.session_state.acc_cart if x["match_id"] != mid]
+                                            if len(updated_cart) >= MAX_ACC_LEGS:
+                                                st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
+                                            else:
+                                                st.session_state.acc_cart = updated_cart + [leg_payload]
+                                                st.toast(f"{home} vs {away} မောင်းထဲ ထည့်ပြီးပါပြီ")
+                                                st.rerun()
 
                 if st.session_state.is_admin:
                     if not bet_closed:
@@ -1549,18 +1625,19 @@ else:
             for raw_s in shown_slips:
                 ev = evaluate_slip(raw_s, matches_lookup, store.get("results", {}))
                 mode_lbl = "🎲 မောင်း" if ev["bet_mode"] == "ACCUMULATOR" else "1️⃣ Single"
+                fee_pct = ev["fee_pct"]
                 with st.container(border=True):
                     if ev["is_finished"]:
                         mult_str = f"{ev['final_mult']:g} ဆ" if ev["final_mult"] is not None else "-"
                         pay_str = f"{ev['payout']:,.0f}" if ev["payout"] is not None else "0"
                         st.markdown(
                             f"**{mode_lbl}** — `@{raw_s.get('username') or 'guest'}` | "
-                            f"Stake: `{ev['stake']:,.0f}` | ရလဒ်ဆ: `{mult_str}` | ပြန်ရငွေ: `{pay_str}`"
+                            f"Stake: `{ev['stake']:,.0f}` | ရလဒ်ဆ: `{mult_str}` | ပြန်ရငွေ ({fee_pct}% ဖြတ်ပြီး): `{pay_str}`"
                         )
                     else:
                         st.markdown(
                             f"**{mode_lbl}** — `@{raw_s.get('username') or 'guest'}` | "
-                            f"Stake: `{ev['stake']:,.0f}` | နိုင်လျှင်ရမည်: `{ev['max_possible_payout']:,.0f}`"
+                            f"Stake: `{ev['stake']:,.0f}` | နိုင်လျှင်ရမည် ({fee_pct}% ဖြတ်ပြီး): `{ev['max_possible_payout']:,.0f}`"
                         )
                     for lg in ev["legs"]:
                         st.markdown(
@@ -1570,6 +1647,7 @@ else:
                     picked = datetime.fromisoformat(raw_s["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
                     st.caption(f"{picked}")
                     if st.button("🗑️ ဖျက်မည်", key=f"del_slip_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}"):
+                        record_slip_in_ledger(store, raw_s)
                         store["slips"] = [
                             x for x in store["slips"]
                             if not (x.get("slip_id") == raw_s.get("slip_id") and x["picked_at"] == raw_s["picked_at"])
@@ -1874,6 +1952,7 @@ if st.session_state.is_admin and tab4 is not None:
                     if act3.button("🗑️ ဖျက်မည်", key=f"del_usr_{uid}", use_container_width=True):
                         store["users"] = [x for x in store["users"] if x["id"] != uid]
                         store["slips"] = [s for s in store["slips"] if s.get("user_id") != uid and s.get("username") != uname]
+                        store["bet_ledger"] = [b for b in store.get("bet_ledger", []) if b.get("user_id") != uid and b.get("username") != uname]
                         store["transactions"] = [t for t in store["transactions"] if t.get("user_id") != uid and t.get("username") != uname]
                         save_store(store)
                         st.rerun()
