@@ -67,6 +67,18 @@ st.markdown("""
         font-size: clamp(13px, 3.2vw, 15px);
         font-weight: 700;
     }
+    .wallet-banner {
+        background: linear-gradient(135deg, #1e3a8a 0%, #1d4ed8 100%);
+        color: #ffffff;
+        padding: 12px 16px;
+        border-radius: 12px;
+        margin-bottom: 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
     .match-time { font-size: clamp(11px, 2.8vw, 14px); color: #888; }
 
     @media (max-width: 640px) {
@@ -93,6 +105,7 @@ st.markdown("""
 
 MMT_TZ = ZoneInfo("Asia/Yangon")
 SHEET_CHUNK_SIZE = 45000
+PAYMENT_ACCOUNTS_TEXT = "KPay / WavePay: 09955015901 (TMH)"
 
 
 # ---------- Google Sheets Client ----------
@@ -167,6 +180,7 @@ DEFAULT_STORE = {
     "custom_matches": [],
     "slips": [],
     "users": [],
+    "transactions": [],
 }
 
 
@@ -333,6 +347,53 @@ def evaluate_slip(slip: dict, matches_lookup: dict, results_map: dict) -> dict:
     }
 
 
+# ---------- User Wallet & KPay/Wave Transaction Calculator ----------
+def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> dict:
+    uid = user.get("id")
+    uname = user.get("username")
+
+    txs = [
+        t for t in store.get("transactions", [])
+        if isinstance(t, dict) and (t.get("user_id") == uid or t.get("username") == uname)
+    ]
+    approved_deposit = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "APPROVED"
+    )
+    pending_deposit = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "PENDING"
+    )
+    # Deduct both APPROVED and PENDING withdrawals so user cannot double-withdraw
+    reserved_withdraw = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") in ("APPROVED", "PENDING")
+    )
+    approved_withdraw = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
+    )
+
+    u_slips = [
+        s for s in store.get("slips", [])
+        if (s.get("user_id") == uid or s.get("username") == uname) and s.get("legs")
+    ]
+    u_evals = [evaluate_slip(s, matches_lookup, store.get("results", {})) for s in u_slips]
+    total_staked = sum(e["stake"] for e in u_evals)
+    total_payout = sum((e["payout"] or 0.0) for e in u_evals if e["is_finished"])
+
+    balance = round(approved_deposit + total_payout - total_staked - reserved_withdraw, 2)
+    return {
+        "balance": balance,
+        "approved_deposit": approved_deposit,
+        "pending_deposit": pending_deposit,
+        "approved_withdraw": approved_withdraw,
+        "reserved_withdraw": reserved_withdraw,
+        "total_staked": total_staked,
+        "total_payout": total_payout,
+    }
+
+
 # ---------- Auth & Password Helpers ----------
 def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
     if salt is None:
@@ -414,6 +475,7 @@ def load_store() -> dict:
                     "custom_matches": data.get("custom_matches", []),
                     "slips": data.get("slips", []),
                     "users": data.get("users", []),
+                    "transactions": data.get("transactions", []),
                 }
     except Exception as e:
         st.error(f"Google Sheet ဖတ်မရပါ: {e}")
@@ -462,7 +524,6 @@ def to_mmt(utc_str: str) -> tuple[str, str, str]:
 
 
 def format_matchup_plain(leg: dict) -> str:
-    """Bold မတင်ဘဲ Team 1 vs Team 2 ကို ပုံမှန်အတိုင်းပြပြီး အပေါ်သင်းကို ⭐ စတားဖြင့်ပြသည်"""
     home = leg.get("home", "Home")
     away = leg.get("away", "Away")
     fav = leg.get("favorite", "HOME")
@@ -638,7 +699,7 @@ def build_individual_slip_html(user: dict, raw_slip: dict, ev: dict, slip_title:
                     </div>
                 </div>
                 <div class="contact-note">
-                    လောင်းကြေးကို အတည်ပြုရန် Kpay/Wave - 09955015901 (TMH) Telegram/Viber - 09666809166 သို့ လောင်းကြေး Slip နှင့် ငွေလွှဲပြေစာ ပေးပို့ရန်
+                    {PAYMENT_ACCOUNTS_TEXT} | Telegram/Viber - 09666809166 သို့ ဆက်သွယ်နိုင်ပါသည်
                 </div>
             </div>
             <table>
@@ -678,6 +739,7 @@ if "api_key" not in st.session_state:
         st.session_state.api_key = ""
 
 store = st.session_state.store
+store.setdefault("transactions", [])
 
 qp = st.query_params
 show_admin_portal = st.session_state.is_admin or (qp.get("admin") == "1") or (qp.get("mode") == "staff")
@@ -694,14 +756,45 @@ if st.session_state.current_user:
 
 current_user = st.session_state.current_user
 
+# ---------- Load Matches Early (needed for Wallet Balance calculation) ----------
+if st.session_state.api_key:
+    api_matches, api_err = fetch_api_matches(st.session_state.api_key)
+    matches_source = DEMO_MATCHES if api_err else api_matches
+else:
+    api_err = None
+    matches_source = DEMO_MATCHES
+
+all_matches = store["custom_matches"] + matches_source
+matches_lookup = {str(m["id"]): m for m in all_matches}
+
+# Clean any finished matches out of accumulator cart
+st.session_state.acc_cart = [
+    leg for leg in st.session_state.acc_cart
+    if not is_match_finished(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))
+]
+
+user_wallet = get_user_wallet_summary(store, current_user, matches_lookup) if current_user else None
+
 st.title("⚽ MM Football Odds & Fixtures")
 st.caption("မြန်မာစံတော်ချိန် (MMT) ပွဲစဉ်၊ ဘော်ဒီ / Over-Under နှင့် မောင်း (Accumulator)")
+
+if current_user and user_wallet and not st.session_state.is_admin:
+    st.markdown(
+        f"""
+        <div class="wallet-banner">
+            <div>👤 <strong>{current_user.get('full_name') or current_user['username']}</strong> (@{current_user['username']})</div>
+            <div>💰 လက်ကျန်ငွေ: <strong>{user_wallet['balance']:,.0f} ကျပ်</strong> (စစ်ဆေးဆဲ ငွေသွင်း: {user_wallet['pending_deposit']:,.0f} ကျပ်)</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 # ---------- Sidebar: User Auth & Hidden Admin Portal ----------
 with st.sidebar:
     st.header("👤 User Account")
-    if current_user:
+    if current_user and user_wallet:
         st.success(f"ဝင်ရောက်ထားသူ: **{current_user.get('full_name') or current_user['username']}** (@{current_user['username']})")
+        st.info(f"💰 လက်ကျန်ငွေ: **{user_wallet['balance']:,.0f} ကျပ်**")
         if st.button("User Logout ထွက်မည်", use_container_width=True):
             st.session_state.current_user = None
             st.session_state.acc_cart = []
@@ -800,32 +893,24 @@ with st.sidebar:
                         save_store(store)
                         st.rerun()
 
-# ---------- Load Matches ----------
-if st.session_state.api_key:
-    api_matches, api_err = fetch_api_matches(st.session_state.api_key)
-    if api_err:
-        matches_source = DEMO_MATCHES
-    else:
-        matches_source = api_matches
-else:
-    api_err = None
-    matches_source = DEMO_MATCHES
-
-all_matches = store["custom_matches"] + matches_source
-matches_lookup = {str(m["id"]): m for m in all_matches}
-
-# Clean any finished matches out of accumulator cart
-st.session_state.acc_cart = [
-    leg for leg in st.session_state.acc_cart
-    if not is_match_finished(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))
-]
-
 # ---------- Tabs ----------
+pending_tx_count = sum(1 for t in store.get("transactions", []) if t.get("status") == "PENDING")
+
 if st.session_state.is_admin:
-    tab1, tab2, tab3 = st.tabs(["📅 ပွဲစဉ်နှင့် ရလဒ်များ", "📋 အားလုံး၏ စလစ်များ", "👥 User Data စီမံရန်"])
+    tx_tab_label = f"💳 KPay / Wave ({pending_tx_count})" if pending_tx_count else "💳 KPay / Wave ငွေစာရင်း"
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📅 ပွဲစဉ်နှင့် ရလဒ်များ",
+        "📋 အားလုံး၏ စလစ်များ",
+        tx_tab_label,
+        "👥 User Data စီမံရန်",
+    ])
 else:
-    tab1, tab2 = st.tabs(["📅 ပွဲစဉ်များ", "🎫 ကျွန်ုပ်၏ Bet Slip & Print"])
-    tab3 = None
+    tab1, tab2, tab3 = st.tabs([
+        "📅 ပွဲစဉ်များ",
+        "🎫 ကျွန်ုပ်၏ Bet Slip & Print",
+        "💳 KPay / Wave ငွေသွင်း-ငွေထုတ်",
+    ])
+    tab4 = None
 
 # ---------- Tab 1: Matches, Single Bet & Accumulator Builder ----------
 with tab1:
@@ -850,23 +935,29 @@ with tab1:
             else:
                 with st.form("submit_acc_slip_form"):
                     acc_stake = st.number_input("မောင်း ထည့်ငွေ (Accumulator Stake)", min_value=100, step=100, value=1000)
-                    st.info(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{acc_stake * cart_full_win_mult:,.0f}** ({cart_full_win_mult:g} ဆ)")
+                    st.info(
+                        f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{acc_stake * cart_full_win_mult:,.0f}** ({cart_full_win_mult:g} ဆ) | "
+                        f"လက်ရှိ လက်ကျန်ငွေ: **{user_wallet['balance']:,.0f} ကျပ်**"
+                    )
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.form_submit_button("✅ မောင်းစလစ် အတည်ပြုမည်", use_container_width=True):
-                        store["slips"].append({
-                            "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
-                            "user_id": current_user["id"],
-                            "username": current_user["username"],
-                            "user_name": current_user.get("full_name") or current_user["username"],
-                            "bet_mode": "ACCUMULATOR",
-                            "legs": list(st.session_state.acc_cart),
-                            "stake": float(acc_stake),
-                            "picked_at": datetime.now(MMT_TZ).isoformat(),
-                        })
-                        save_store(store)
-                        st.session_state.acc_cart = []
-                        st.success("မောင်းစလစ် (Accumulator Slip) သိမ်းဆည်းပြီးပါပြီ။")
-                        st.rerun()
+                        if float(acc_stake) > user_wallet["balance"]:
+                            st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
+                        else:
+                            store["slips"].append({
+                                "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
+                                "user_id": current_user["id"],
+                                "username": current_user["username"],
+                                "user_name": current_user.get("full_name") or current_user["username"],
+                                "bet_mode": "ACCUMULATOR",
+                                "legs": list(st.session_state.acc_cart),
+                                "stake": float(acc_stake),
+                                "picked_at": datetime.now(MMT_TZ).isoformat(),
+                            })
+                            save_store(store)
+                            st.session_state.acc_cart = []
+                            st.success("မောင်းစလစ် (Accumulator Slip) သိမ်းဆည်းပြီးပါပြီ။")
+                            st.rerun()
                     if col_a2.form_submit_button("🗑️ မောင်းခြင်းတောင်း ရှင်းမည်", use_container_width=True):
                         st.session_state.acc_cart = []
                         st.rerun()
@@ -1010,19 +1101,22 @@ with tab1:
                                 )
                                 st.caption(f"အပြည့်နိုင်လျှင် ရမည့်ငွေ: **{single_stake * 2:,.0f}**")
                                 if st.button("1️⃣ Single Bet တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
-                                    store["slips"].append({
-                                        "slip_id": f"SGL-{int(datetime.now().timestamp() * 1000)}",
-                                        "user_id": current_user["id"],
-                                        "username": current_user["username"],
-                                        "user_name": current_user.get("full_name") or current_user["username"],
-                                        "bet_mode": "SINGLE",
-                                        "legs": [leg_payload],
-                                        "stake": float(single_stake),
-                                        "picked_at": datetime.now(MMT_TZ).isoformat(),
-                                    })
-                                    save_store(store)
-                                    st.success("Single Bet စလစ် ထည့်ပြီးပါပြီ။")
-                                    st.rerun()
+                                    if float(single_stake) > user_wallet["balance"]:
+                                        st.error("⚠️ လက်ကျန်ငွေ မလုံလောက်ပါ။ KPay / Wave မှ ငွေအရင်ဖြည့်ပါ။")
+                                    else:
+                                        store["slips"].append({
+                                            "slip_id": f"SGL-{int(datetime.now().timestamp() * 1000)}",
+                                            "user_id": current_user["id"],
+                                            "username": current_user["username"],
+                                            "user_name": current_user.get("full_name") or current_user["username"],
+                                            "bet_mode": "SINGLE",
+                                            "legs": [leg_payload],
+                                            "stake": float(single_stake),
+                                            "picked_at": datetime.now(MMT_TZ).isoformat(),
+                                        })
+                                        save_store(store)
+                                        st.success("Single Bet စလစ် ထည့်ပြီးပါပြီ။")
+                                        st.rerun()
 
                             with b_col2:
                                 in_cart = any(x["match_id"] == mid for x in st.session_state.acc_cart)
@@ -1102,7 +1196,7 @@ with tab1:
                         save_store(store)
                         st.rerun()
 
-# ---------- Tab 2: Individual Single Bet & Individual Accumulator Print Slips ----------
+# ---------- Tab 2: Bet Slips ----------
 if not st.session_state.is_admin:
     with tab2:
         st.subheader("🎫 ကျွန်ုပ်၏ Bet Slip & Print")
@@ -1140,7 +1234,7 @@ if not st.session_state.is_admin:
                             height=250,
                             scrolling=True,
                         )
-                        if st.button(
+                        if not ev["is_finished"] and st.button(
                             f"🗑️ Single Bet #{idx} ဖျက်မည်",
                             key=f"u_del_sgl_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}",
                         ):
@@ -1165,7 +1259,7 @@ if not st.session_state.is_admin:
                             height=box_height,
                             scrolling=True,
                         )
-                        if st.button(
+                        if not ev["is_finished"] and st.button(
                             f"🗑️ မောင်း #{idx} ဖျက်မည်",
                             key=f"u_del_acc_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}",
                         ):
@@ -1226,9 +1320,242 @@ else:
                 save_store(store)
                 st.rerun()
 
-# ---------- Tab 3: Admin User Data Management ----------
-if st.session_state.is_admin and tab3 is not None:
+# ---------- Tab 3: KPay / Wave Transactions (User & Admin) ----------
+if not st.session_state.is_admin:
     with tab3:
+        st.subheader("💳 KPay / Wave ငွေသွင်း - ငွေထုတ်")
+        if not current_user:
+            st.info("KPay / Wave ငွေသွင်း-ငွေထုတ် ပြုလုပ်ရန် Sidebar မှ User Login / Register ဝင်ပါ။")
+        else:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("💰 လက်ကျန်ငွေ", f"{user_wallet['balance']:,.0f} ကျပ်")
+            m2.metric("📥 အတည်ပြုပြီး ငွေသွင်း", f"{user_wallet['approved_deposit']:,.0f} ကျပ်")
+            m3.metric("🏆 စုစုပေါင်း အနိုင်ရငွေ", f"{user_wallet['total_payout']:,.0f} ကျပ်")
+            m4.metric("📤 ထုတ်ယူပြီးငွေ", f"{user_wallet['approved_withdraw']:,.0f} ကျပ်")
+
+            st.info(f"📌 ငွေလွှဲရန် အကောင့် — **{PAYMENT_ACCOUNTS_TEXT}** (ငွေလွှဲပြီးပါက Transaction ID နောက်ဆုံးဂဏန်းများ ထည့်သွင်းတင်ပြပါ)")
+
+            tx_col1, tx_col2 = st.columns(2)
+
+            # Deposit Form
+            with tx_col1:
+                with st.container(border=True):
+                    st.markdown("### 📥 ငွေသွင်းရန် (Deposit)")
+                    with st.form("user_deposit_form", clear_on_submit=True):
+                        dep_method = st.selectbox("ငွေပေးချေမှု စနစ်", ["KBZPay (KPay)", "WavePay"], key="dep_m")
+                        dep_amount = st.number_input("ငွေသွင်းပမာဏ (ကျပ်)", min_value=1000, step=1000, value=10000, key="dep_a")
+                        dep_sender_name = st.text_input("ငွေလွှဲသူ အကောင့်အမည်", placeholder="ဥပမာ - U Kyaw Kyaw")
+                        dep_sender_phone = st.text_input("ငွေလွှဲသူ ဖုန်းနံပါတ်", value=current_user.get("phone", ""), placeholder="09xxxxxxxxx")
+                        dep_ref = st.text_input("Transaction ID / ပြေစာနံပါတ် (နောက်ဆုံး ၆ လုံး)", placeholder="ဥပမာ - 123456")
+                        dep_note = st.text_input("မှတ်ချက် (Optional)")
+                        if st.form_submit_button("✅ ငွေသွင်းစာရင်း တင်မည်", use_container_width=True):
+                            if not dep_sender_name.strip() or not dep_ref.strip():
+                                st.error("ငွေလွှဲသူ အမည် နှင့် Transaction ID နံပါတ် မဖြစ်မနေ ထည့်သွင်းပါ။")
+                            else:
+                                store.setdefault("transactions", []).append({
+                                    "tx_id": f"DEP-{int(datetime.now().timestamp() * 1000)}",
+                                    "user_id": current_user["id"],
+                                    "username": current_user["username"],
+                                    "user_name": current_user.get("full_name") or current_user["username"],
+                                    "tx_type": "DEPOSIT",
+                                    "method": dep_method,
+                                    "amount": float(dep_amount),
+                                    "account_name": dep_sender_name.strip(),
+                                    "account_phone": dep_sender_phone.strip(),
+                                    "ref_no": dep_ref.strip(),
+                                    "note": dep_note.strip(),
+                                    "status": "PENDING",
+                                    "created_at": datetime.now(MMT_TZ).isoformat(),
+                                    "updated_at": None,
+                                })
+                                save_store(store)
+                                st.success("ငွေသွင်းစာရင်း တင်ပြီးပါပြီ။ Admin စစ်ဆေးအတည်ပြုပြီးပါက လက်ကျန်ငွေထဲ ရောက်ရှိပါမည်။")
+                                st.rerun()
+
+            # Withdraw Form
+            with tx_col2:
+                with st.container(border=True):
+                    st.markdown("### 📤 ငွေထုတ်ရန် (Withdraw)")
+                    with st.form("user_withdraw_form", clear_on_submit=True):
+                        wd_method = st.selectbox("လက်ခံမည့် အကောင့်အမျိုးအစား", ["KBZPay (KPay)", "WavePay"], key="wd_m")
+                        wd_amount = st.number_input("ငွေထုတ်ပမာဏ (ကျပ်)", min_value=1000, step=1000, value=5000, key="wd_a")
+                        wd_acc_name = st.text_input("လက်ခံမည့် အကောင့်အမည်", value=current_user.get("full_name", ""))
+                        wd_acc_phone = st.text_input("လက်ခံမည့် ဖုန်းနံပါတ်", value=current_user.get("phone", ""), placeholder="09xxxxxxxxx")
+                        wd_note = st.text_input("မှတ်ချက် (Optional)", key="wd_n")
+                        if st.form_submit_button("💸 ငွေထုတ်ရန် တောင်းဆိုမည်", use_container_width=True):
+                            if float(wd_amount) > user_wallet["balance"]:
+                                st.error(f"⚠️ လက်ကျန်ငွေ ({user_wallet['balance']:,.0f} ကျပ်) ထက် ပိုထုတ်၍ မရပါ။")
+                            elif not wd_acc_name.strip() or not wd_acc_phone.strip():
+                                st.error("လက်ခံမည့် အကောင့်အမည် နှင့် ဖုန်းနံပါတ် ထည့်သွင်းပါ။")
+                            else:
+                                store.setdefault("transactions", []).append({
+                                    "tx_id": f"WDR-{int(datetime.now().timestamp() * 1000)}",
+                                    "user_id": current_user["id"],
+                                    "username": current_user["username"],
+                                    "user_name": current_user.get("full_name") or current_user["username"],
+                                    "tx_type": "WITHDRAW",
+                                    "method": wd_method,
+                                    "amount": float(wd_amount),
+                                    "account_name": wd_acc_name.strip(),
+                                    "account_phone": wd_acc_phone.strip(),
+                                    "ref_no": "-",
+                                    "note": wd_note.strip(),
+                                    "status": "PENDING",
+                                    "created_at": datetime.now(MMT_TZ).isoformat(),
+                                    "updated_at": None,
+                                })
+                                save_store(store)
+                                st.success("ငွေထုတ်တောင်းဆိုမှု တင်ပြီးပါပြီ။ Admin မှ အမြန်ဆုံး လွှဲပေးပါမည်။")
+                                st.rerun()
+
+            st.divider()
+            st.markdown("### 📜 ကျွန်ုပ်၏ KPay / Wave ငွေစာရင်း မှတ်တမ်း")
+            my_txs = [
+                t for t in store.get("transactions", [])
+                if isinstance(t, dict) and (t.get("user_id") == current_user["id"] or t.get("username") == current_user["username"])
+            ]
+            my_txs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+
+            if not my_txs:
+                st.info("ငွေသွင်း / ငွေထုတ် မှတ်တမ်း မရှိသေးပါ။")
+            else:
+                for tx in my_txs:
+                    t_type_lbl = "📥 ငွေသွင်း (Deposit)" if tx.get("tx_type") == "DEPOSIT" else "📤 ငွေထုတ် (Withdraw)"
+                    st_val = tx.get("status", "PENDING")
+                    status_badge = {
+                        "PENDING": "⏳ စောင့်ဆိုင်းဆဲ (Pending)",
+                        "APPROVED": "✅ အတည်ပြုပြီး (Approved)",
+                        "REJECTED": "❌ ငြင်းပယ်ခံရ (Rejected)",
+                    }.get(st_val, st_val)
+                    created_str = datetime.fromisoformat(tx["created_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
+
+                    with st.container(border=True):
+                        c_t1, c_t2 = st.columns([3, 2])
+                        c_t1.markdown(f"**{t_type_lbl}** — `{tx.get('method')}` • **{tx.get('amount', 0):,.0f} ကျပ်**")
+                        c_t2.markdown(f"<div style='text-align:right;'><strong>{status_badge}</strong></div>", unsafe_allow_html=True)
+                        st.caption(
+                            f"ID: `{tx.get('tx_id')}` | အကောင့်: {tx.get('account_name')} ({tx.get('account_phone')}) | "
+                            f"Ref: `{tx.get('ref_no')}` | အချိန်: {created_str}"
+                        )
+                        if tx.get("note"):
+                            st.caption(f"📝 မှတ်ချက်: {tx['note']}")
+else:
+    # Admin Transaction Management Tab
+    with tab3:
+        st.subheader("💳 User KPay / Wave Transaction များ စီမံရန်")
+        all_txs = [t for t in store.get("transactions", []) if isinstance(t, dict)]
+
+        # Admin manual credit / debit adjustment
+        with st.expander("➕ Admin မှ User ထံ ငွေတိုက်ရိုက် ထည့်ပေးရန် / နုတ်ယူရန်"):
+            users_list = store.get("users", [])
+            if not users_list:
+                st.caption("User မရှိသေးပါ။")
+            else:
+                with st.form("admin_manual_tx_form", clear_on_submit=True):
+                    target_uname = st.selectbox("User ရွေးချယ်ရန်", [u["username"] for u in users_list])
+                    adj_type = st.selectbox("အမျိုးအစား", ["DEPOSIT", "WITHDRAW"], format_func=lambda x: "📥 ငွေထည့်ပေးမည် (Deposit)" if x == "DEPOSIT" else "📤 ငွေနုတ်ယူမည် (Withdraw)")
+                    adj_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay", "Admin Bonus/Adjust"])
+                    adj_amount = st.number_input("ပမာဏ (ကျပ်)", min_value=100, step=500, value=5000)
+                    adj_note = st.text_input("အကြောင်းအရာ / မှတ်ချက်", value="Admin မှ တိုက်ရိုက်ထည့်ပေးသည်")
+                    if st.form_submit_button("အတည်ပြု ထည့်သွင်းမည်", use_container_width=True):
+                        target_u = next((u for u in users_list if u["username"] == target_uname), None)
+                        if target_u:
+                            now_iso = datetime.now(MMT_TZ).isoformat()
+                            store.setdefault("transactions", []).append({
+                                "tx_id": f"ADM-{int(datetime.now().timestamp() * 1000)}",
+                                "user_id": target_u["id"],
+                                "username": target_u["username"],
+                                "user_name": target_u.get("full_name") or target_u["username"],
+                                "tx_type": adj_type,
+                                "method": adj_method,
+                                "amount": float(adj_amount),
+                                "account_name": "Admin",
+                                "account_phone": "-",
+                                "ref_no": "ADMIN-DIRECT",
+                                "note": adj_note.strip(),
+                                "status": "APPROVED",
+                                "created_at": now_iso,
+                                "updated_at": now_iso,
+                            })
+                            save_store(store)
+                            st.success(f"@{target_uname} အတွက် စာရင်းထည့်သွင်းပြီးပါပြီ။")
+                            st.rerun()
+
+        if not all_txs:
+            st.info("KPay / Wave Transaction မရှိသေးပါ။")
+        else:
+            f_col1, f_col2 = st.columns(2)
+            status_filter = f_col1.selectbox(
+                "အခြေအနေ စစ်ထုတ်ရန်",
+                ["PENDING", "ALL", "APPROVED", "REJECTED"],
+                format_func=lambda x: {
+                    "PENDING": "⏳ စောင့်ဆိုင်းဆဲ (Pending)",
+                    "ALL": "အားလုံး",
+                    "APPROVED": "✅ အတည်ပြုပြီး",
+                    "REJECTED": "❌ ငြင်းပယ်ပြီး",
+                }[x],
+            )
+            type_filter = f_col2.selectbox(
+                "အမျိုးအစား စစ်ထုတ်ရန်",
+                ["ALL", "DEPOSIT", "WITHDRAW"],
+                format_func=lambda x: {"ALL": "ငွေသွင်း + ငွေထုတ်", "DEPOSIT": "📥 ငွေသွင်းသာ", "WITHDRAW": "📤 ငွေထုတ်သာ"}[x],
+            )
+
+            filtered_txs = [
+                t for t in all_txs
+                if (status_filter == "ALL" or t.get("status") == status_filter)
+                and (type_filter == "ALL" or t.get("tx_type") == type_filter)
+            ]
+            filtered_txs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+
+            if not filtered_txs:
+                st.caption("ရွေးချယ်ထားသော စစ်ထုတ်မှုအတွက် စာရင်းမရှိပါ။")
+            else:
+                for tx in filtered_txs:
+                    tx_id = tx.get("tx_id")
+                    t_type_lbl = "📥 ငွေသွင်း (DEPOSIT)" if tx.get("tx_type") == "DEPOSIT" else "📤 ငွေထုတ် (WITHDRAW)"
+                    st_val = tx.get("status", "PENDING")
+                    created_str = datetime.fromisoformat(tx["created_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
+
+                    with st.container(border=True):
+                        c1, c2 = st.columns([3, 2])
+                        c1.markdown(
+                            f"**{t_type_lbl}** — `@{tx.get('username')}` | "
+                            f"`{tx.get('method')}` | **{tx.get('amount', 0):,.0f} ကျပ်**"
+                        )
+                        c2.markdown(f"<div style='text-align:right;'>Status: <code>{st_val}</code></div>", unsafe_allow_html=True)
+                        st.caption(
+                            f"Tx ID: `{tx_id}` | အကောင့်: {tx.get('account_name')} ({tx.get('account_phone')}) | "
+                            f"Ref/ပြေစာ: `{tx.get('ref_no')}` | အချိန်: {created_str}"
+                        )
+                        if tx.get("note"):
+                            st.caption(f"📝 မှတ်ချက်: {tx['note']}")
+
+                        b1, b2, b3 = st.columns(3)
+                        if st_val != "APPROVED":
+                            if b1.button("✅ အတည်ပြုမည် (Approve)", key=f"app_tx_{tx_id}", use_container_width=True):
+                                for item in store["transactions"]:
+                                    if item.get("tx_id") == tx_id:
+                                        item["status"] = "APPROVED"
+                                        item["updated_at"] = datetime.now(MMT_TZ).isoformat()
+                                save_store(store)
+                                st.rerun()
+                        if st_val != "REJECTED":
+                            if b2.button("❌ ငြင်းပယ်မည် (Reject)", key=f"rej_tx_{tx_id}", use_container_width=True):
+                                for item in store["transactions"]:
+                                    if item.get("tx_id") == tx_id:
+                                        item["status"] = "REJECTED"
+                                        item["updated_at"] = datetime.now(MMT_TZ).isoformat()
+                                save_store(store)
+                                st.rerun()
+                        if b3.button("🗑️ ဖျက်မည်", key=f"del_tx_{tx_id}", use_container_width=True):
+                            store["transactions"] = [x for x in store["transactions"] if x.get("tx_id") != tx_id]
+                            save_store(store)
+                            st.rerun()
+
+# ---------- Tab 4: Admin User Data Management ----------
+if st.session_state.is_admin and tab4 is not None:
+    with tab4:
         st.subheader("👥 User Data စီမံခန့်ခွဲခြင်း")
         users = store.get("users", [])
 
@@ -1252,13 +1579,11 @@ if st.session_state.is_admin and tab3 is not None:
             for idx, u in enumerate(users):
                 uid = u["id"]
                 uname = u["username"]
+                w_info = get_user_wallet_summary(store, u, matches_lookup)
                 u_slips = [
                     s for s in store.get("slips", [])
                     if (s.get("user_id") == uid or s.get("username") == uname) and s.get("legs")
                 ]
-                u_evals = [evaluate_slip(s, matches_lookup, store.get("results", {})) for s in u_slips]
-                u_stake = sum(e["stake"] for e in u_evals)
-                u_payout = sum((e["payout"] or 0.0) for e in u_evals)
                 status = u.get("status", "active")
 
                 with st.container(border=True):
@@ -1266,7 +1591,7 @@ if st.session_state.is_admin and tab3 is not None:
                     c1.markdown(f"**{u.get('full_name') or uname}** (`@{uname}`)")
                     c1.caption(
                         f"📞 {u.get('phone') or '-'} • စလစ်: {len(u_slips)} စောင် • "
-                        f"ထည့်ငွေ: {u_stake:,.0f} • ပြန်ရငွေ: {u_payout:,.0f}"
+                        f"ငွေသွင်း: {w_info['approved_deposit']:,.0f} • လက်ကျန်ငွေ: {w_info['balance']:,.0f} ကျပ်"
                     )
                     c2.markdown(f"**Status:** `{'ACTIVE' if status == 'active' else 'SUSPENDED'}`")
 
@@ -1292,5 +1617,6 @@ if st.session_state.is_admin and tab3 is not None:
                     if act3.button("🗑️ User ဖျက်မည်", key=f"del_usr_{uid}", use_container_width=True):
                         store["users"] = [x for x in store["users"] if x["id"] != uid]
                         store["slips"] = [s for s in store["slips"] if s.get("user_id") != uid and s.get("username") != uname]
+                        store["transactions"] = [t for t in store["transactions"] if t.get("user_id") != uid and t.get("username") != uname]
                         save_store(store)
                         st.rerun()
