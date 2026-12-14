@@ -625,42 +625,30 @@ def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> di
     }
 
 
-def get_agent_own_wallet_summary(store: dict, agent: dict) -> dict:
-    aid = agent.get("id")
-    auname = agent.get("username")
-
-    txs = [
-        t for t in store.get("agent_transactions", [])
-        if isinstance(t, dict) and (t.get("agent_id") == aid or t.get("agent_username") == auname)
-    ]
-    approved_deposit = sum(
-        float(t.get("amount", 0) or 0)
-        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "APPROVED"
-    )
-    pending_deposit = sum(
-        float(t.get("amount", 0) or 0)
-        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "PENDING"
-    )
-    reserved_withdraw = sum(
-        float(t.get("amount", 0) or 0)
-        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") in ("APPROVED", "PENDING")
-    )
-    approved_withdraw = sum(
-        float(t.get("amount", 0) or 0)
-        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
-    )
-
-    balance = round(approved_deposit - reserved_withdraw, 2)
-    return {
-        "balance": balance,
-        "approved_deposit": approved_deposit,
-        "pending_deposit": pending_deposit,
-        "approved_withdraw": approved_withdraw,
-        "reserved_withdraw": reserved_withdraw,
-    }
+def get_agent_code(agent: dict) -> str:
+    code_val = (agent.get("agent_code") or "").strip().upper()
+    if code_val:
+        return code_val
+    aid = str(agent.get("id") or "")
+    suffix = re.sub(r"[^A-Z0-9]", "", aid.upper())[-6:]
+    return f"AG{suffix}" if suffix else "AG0001"
 
 
-def get_agent_downline_summary(store: dict, agent: dict) -> dict:
+def find_agent_by_code(store: dict, agent_code: str) -> dict | None:
+    clean_code = (agent_code or "").strip().upper()
+    if not clean_code:
+        return None
+    for a in store.get("agents", []) or []:
+        if not isinstance(a, dict):
+            continue
+        if a.get("status", "active") != "active":
+            continue
+        if get_agent_code(a) == clean_code:
+            return a
+    return None
+
+
+def get_agent_downline_summary(store: dict, agent: dict, matches_lookup: dict | None = None, results_map: dict | None = None) -> dict:
     aid = agent.get("id")
     auname = agent.get("username")
 
@@ -698,6 +686,27 @@ def get_agent_downline_summary(store: dict, agent: dict) -> dict:
         for t in u_txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "PENDING"
     )
 
+    user_loss_to_agent = 0.0
+    if matches_lookup is not None and results_map is not None:
+        u_ledger = [
+            s for s in get_all_ledger_slips(store)
+            if isinstance(s, dict)
+            and (
+                s.get("agent_id") == aid
+                or (s.get("agent_username") or "").lower() == (auname or "").lower()
+                or s.get("user_id") in downline_uids
+                or (s.get("username") or "").lower() in downline_unames
+            )
+        ]
+        for s in u_ledger:
+            ev = evaluate_slip(s, matches_lookup, results_map)
+            if ev["is_finished"]:
+                stake_val = float(ev["stake"] or 0.0)
+                payout_val = float(ev["payout"] or 0.0)
+                if payout_val < stake_val:
+                    user_loss_to_agent += round(stake_val - payout_val, 2)
+    user_loss_to_agent = round(user_loss_to_agent, 2)
+
     return {
         "user_count": len(downline_users),
         "users": downline_users,
@@ -706,6 +715,47 @@ def get_agent_downline_summary(store: dict, agent: dict) -> dict:
         "approved_user_wd": approved_user_wd,
         "pending_user_wd": pending_user_wd,
         "net_user_cashflow": round(approved_user_dep - approved_user_wd, 2),
+        "user_loss_to_agent": user_loss_to_agent,
+    }
+
+
+def get_agent_own_wallet_summary(store: dict, agent: dict, matches_lookup: dict | None = None, results_map: dict | None = None) -> dict:
+    aid = agent.get("id")
+    auname = agent.get("username")
+
+    txs = [
+        t for t in store.get("agent_transactions", [])
+        if isinstance(t, dict) and (t.get("agent_id") == aid or t.get("agent_username") == auname)
+    ]
+    approved_deposit = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "APPROVED"
+    )
+    pending_deposit = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "PENDING"
+    )
+    reserved_withdraw = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") in ("APPROVED", "PENDING")
+    )
+    approved_withdraw = sum(
+        float(t.get("amount", 0) or 0)
+        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
+    )
+
+    downline = get_agent_downline_summary(store, agent, matches_lookup=matches_lookup, results_map=results_map)
+    user_loss_in = float(downline.get("user_loss_to_agent") or 0.0)
+    admin_funded_net = round(approved_deposit - reserved_withdraw, 2)
+    balance = round(admin_funded_net + user_loss_in, 2)
+    return {
+        "balance": balance,
+        "admin_funded_net": admin_funded_net,
+        "user_loss_in": user_loss_in,
+        "approved_deposit": approved_deposit,
+        "pending_deposit": pending_deposit,
+        "approved_withdraw": approved_withdraw,
+        "reserved_withdraw": reserved_withdraw,
     }
 
 
@@ -777,7 +827,7 @@ def authenticate_user(store: dict, username: str, password: str) -> tuple[dict |
     return None, "Username သို့မဟုတ် Password မှားယွင်းနေပါသည်။"
 
 
-def create_agent(store: dict, username: str, password: str, full_name: str = "", phone: str = "") -> tuple[bool, str]:
+def create_agent(store: dict, username: str, password: str, full_name: str = "", phone: str = "", agent_code: str = "") -> tuple[bool, str]:
     clean_user = (username or "").strip().lower()
     if not is_valid_username(clean_user):
         return False, "Agent Username သည် a-z, 0-9, _ ဖြင့် ၃ လုံးမှ ၂၄ လုံးအတွင်း ဖြစ်ရပါမည်။"
@@ -787,13 +837,20 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
     if not clean_phone or not is_valid_mm_phone(clean_phone):
         return False, "Agent ဖုန်းနံပါတ် ထည့်သွင်းရန် လိုအပ်ပါသည် (ဥပမာ - 09xxxxxxxxx)။"
 
+    clean_code = re.sub(r"[^A-Z0-9_]", "", (agent_code or "").strip().upper())
+    if not clean_code:
+        clean_code = f"AG{int(datetime.now().timestamp()) % 100000:05d}"
+
     agents = store.setdefault("agents", [])
     if any((a.get("username") or "").lower() == clean_user for a in agents if isinstance(a, dict)):
         return False, "ဤ Agent Username ရှိပြီးသား ဖြစ်ပါသည်။"
+    if any(get_agent_code(a) == clean_code for a in agents if isinstance(a, dict)):
+        return False, "ဤ Agent Code ရှိပြီးသား ဖြစ်ပါသည်။ အခြား Code ထည့်ပါ။"
 
     salt, pw_hash = hash_secret_pbkdf2(password)
     new_agent = {
         "id": f"agt-{int(datetime.now().timestamp() * 1000)}",
+        "agent_code": clean_code,
         "username": clean_user,
         "full_name": (full_name or "").strip()[:50] or clean_user,
         "phone": clean_phone,
@@ -805,7 +862,7 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
     }
     agents.append(new_agent)
     save_store(store)
-    return True, "Agent အကောင့် ဖန်တီးပြီးပါပြီ။"
+    return True, f"Agent အကောင့် ဖန်တီးပြီးပါပြီ (Code: {clean_code})။"
 
 
 def authenticate_agent(store: dict, username: str, password: str) -> tuple[dict | None, str]:
@@ -1312,8 +1369,8 @@ st.session_state.acc_cart = [
 ][:MAX_ACC_LEGS]
 
 user_wallet = get_user_wallet_summary(store, current_user, matches_lookup) if current_user else None
-agent_own_wallet = get_agent_own_wallet_summary(store, current_agent) if current_agent else None
-agent_downline = get_agent_downline_summary(store, current_agent) if current_agent else None
+agent_own_wallet = get_agent_own_wallet_summary(store, current_agent, matches_lookup, store.get('results', {})) if current_agent else None
+agent_downline = get_agent_downline_summary(store, current_agent, matches_lookup, store.get('results', {})) if current_agent else None
 
 st.title("⚽ MM Football Odds & Fixtures")
 
@@ -1375,32 +1432,20 @@ with st.sidebar:
                                 st.error(msg)
 
             with auth_tab2:
-                active_agents = [a for a in store.get("agents", []) if isinstance(a, dict) and a.get("status", "active") == "active"]
                 with st.form("user_register_form", clear_on_submit=True):
                     r_name = st.text_input("အမည်")
                     r_user = st.text_input("Username")
                     r_phone = st.text_input("ဖုန်းနံပါတ်")
                     r_pass = st.text_input("Password (၆ လုံးအထက်)", type="password")
-                    sel_ag_user = None
-                    if active_agents:
-                        sel_ag_user = st.selectbox(
-                            "သက်ဆိုင်ရာ Agent ရွေးရန်",
-                            [a["username"] for a in active_agents],
-                            format_func=lambda u: next(
-                                (f"{a.get('full_name') or a['username']} (@{a['username']})" for a in active_agents if a["username"] == u),
-                                u,
-                            ),
-                        )
-                    else:
-                        st.caption("လက်ရှိ ဖွင့်ထားသော Agent မရှိသေးပါ။")
+                    r_ag_code = st.text_input("Agent Code", placeholder="ဥပမာ - AG00001")
                     if st.form_submit_button("Register လုပ်မည်", use_container_width=True):
                         blocked_reg, wait_reg = is_rate_limited("user_register", max_attempts=5, window_sec=300)
+                        chosen_ag = find_agent_by_code(store, r_ag_code)
                         if blocked_reg:
                             st.error(f"⛔ {wait_reg} စက္ကန့် စောင့်ပါ။")
-                        elif not sel_ag_user:
-                            st.error("သက်ဆိုင်ရာ Agent ရွေးချယ်ရန် လိုအပ်ပါသည်။")
+                        elif not chosen_ag:
+                            st.error("Agent Code မှန်ကန်စွာ ထည့်သွင်းရန် လိုအပ်ပါသည်။")
                         else:
-                            chosen_ag = next((a for a in active_agents if a["username"] == sel_ag_user), None)
                             ok, msg = register_user(store, r_user, r_pass, r_name, r_phone, agent_obj=chosen_ag)
                             if ok:
                                 st.success(msg)
@@ -1817,10 +1862,11 @@ if st.session_state.is_admin:
             with st.form("admin_create_agent_form", clear_on_submit=True):
                 ag_n = st.text_input("Agent အမည်")
                 ag_u = st.text_input("Agent Username")
+                ag_code_in = st.text_input("Agent Code (User များ ထည့်သွင်းရမည့် ကုဒ်)", placeholder="ဥပမာ - AG001")
                 ag_p = st.text_input("Agent ဖုန်းနံပါတ် (User များ ငွေသွင်း/ထုတ်ရမည့် နံပါတ်)")
                 ag_pw = st.text_input("Password (၆ လုံးအထက်)", type="password")
                 if st.form_submit_button("Agent ဖန်တီးမည်", use_container_width=True):
-                    ok, msg = create_agent(store, ag_u, ag_pw, ag_n, ag_p)
+                    ok, msg = create_agent(store, ag_u, ag_pw, ag_n, ag_p, agent_code=ag_code_in)
                     if ok:
                         st.success(msg)
                         st.rerun()
@@ -1834,16 +1880,17 @@ if st.session_state.is_admin:
             for idx, ag in enumerate(agents):
                 aid = ag["id"]
                 auname = ag["username"]
-                aw = get_agent_own_wallet_summary(store, ag)
-                ad = get_agent_downline_summary(store, ag)
+                acode = get_agent_code(ag)
+                aw = get_agent_own_wallet_summary(store, ag, matches_lookup, store.get("results", {}))
+                ad = get_agent_downline_summary(store, ag, matches_lookup, store.get("results", {}))
                 astatus = ag.get("status", "active")
 
                 with st.container(border=True):
                     c1, c2 = st.columns([3, 2])
-                    c1.markdown(f"**{ag.get('full_name') or auname}** (`@{auname}`)")
+                    c1.markdown(f"**{ag.get('full_name') or auname}** (`@{auname}`) • Code: `{acode}`")
                     c1.caption(
                         f"📞 နံပါတ်: `{ag.get('phone') or '-'}` • 👥 User: {ad['user_count']} • "
-                        f"Agent ငွေ: **{aw['balance']:,.0f} ကျပ်**"
+                        f"User အရှုံး: **{ad['user_loss_to_agent']:,.0f}** • Agent ငွေ: **{aw['balance']:,.0f} ကျပ်**"
                     )
                     c2.markdown(f"`{'ACTIVE' if astatus == 'active' else 'SUSPENDED'}`")
 
@@ -1899,7 +1946,10 @@ elif current_agent:
 
     with ag_tab1:
         st.subheader(f"👥 Agent (@{current_agent['username']}) အောက်ရှိ User များ")
-        st.caption(f"📞 သင်၏ ငွေသွင်း/ငွေထုတ် ဖုန်းနံပါတ်: `{current_agent.get('phone') or '-'}`")
+        st.caption(
+            f"🔑 Agent Code: `{get_agent_code(current_agent)}` • "
+            f"📞 ငွေသွင်း/ငွေထုတ် နံပါတ်: `{current_agent.get('phone') or '-'}`"
+        )
 
         with st.expander("➕ User အသစ် ထည့်မည်"):
             with st.form("agent_add_user_form", clear_on_submit=True):
@@ -1907,13 +1957,18 @@ elif current_agent:
                 au_user = st.text_input("Username")
                 au_phone = st.text_input("ဖုန်းနံပါတ်")
                 au_pass = st.text_input("Password (၆ လုံးအထက်)", type="password")
+                au_ag_code = st.text_input("Agent Code အတည်ပြုရန်", value=get_agent_code(current_agent))
                 if st.form_submit_button("✅ User ထည့်မည်", use_container_width=True):
-                    ok, msg = register_user(store, au_user, au_pass, au_name, au_phone, agent_obj=current_agent)
-                    if ok:
-                        st.success(msg)
-                        st.rerun()
+                    matched_code_ag = find_agent_by_code(store, au_ag_code)
+                    if not matched_code_ag or matched_code_ag.get("id") != current_agent.get("id"):
+                        st.error("သင့် Agent Code ကို မှန်ကန်စွာ ထည့်သွင်းပါ။")
                     else:
-                        st.error(msg)
+                        ok, msg = register_user(store, au_user, au_pass, au_name, au_phone, agent_obj=current_agent)
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
 
         my_users = agent_downline["users"]
         if not my_users:
@@ -1963,10 +2018,17 @@ elif current_agent:
 
     with ag_tab2:
         st.subheader("💳 သင့် User များ၏ ငွေသွင်း / ငွေထုတ် (သင့်နှင့်သာ ဆိုင်သည်)")
+        st.caption(
+            f"🏦 Admin မှ ထည့်ဝင်ထားသော လက်ကျန်: **{agent_own_wallet['admin_funded_net']:,.0f} ကျပ်** • "
+            f"📉 User အရှုံးရငွေ: **{agent_downline['user_loss_to_agent']:,.0f} ကျပ်**"
+        )
         m1, m2, m3 = st.columns(3)
         m1.metric("📥 User ငွေသွင်းပြီး", f"{agent_downline['approved_user_dep']:,.0f}")
         m2.metric("📤 User ငွေထုတ်ပြီး", f"{agent_downline['approved_user_wd']:,.0f}")
-        m3.metric("⚖️ User ငွေစာရင်း အသားတင်", f"{agent_downline['net_user_cashflow']:,.0f}")
+        m3.metric("📉 User အရှုံး (Agent ထဲသို့)", f"{agent_downline['user_loss_to_agent']:,.0f}")
+
+        if float(agent_own_wallet["admin_funded_net"]) <= 0:
+            st.warning("⚠️ Admin ဆီမှ ထည့်ဝင်ထားသော ငွေမရှိသေးပါ။ User ကို ငွေသွင်း/ငွေထုတ် မပြုလုပ်နိုင်ပါ (Admin ထံမှ ငွေသွင်းပြီးမှ ပြုလုပ်နိုင်မည်)။")
 
         if agent_downline["users"]:
             with st.expander("➕ သင့် User ထံ ငွေတိုက်ရိုက် ထည့်ရန် / နုတ်ရန်"):
@@ -1977,8 +2039,11 @@ elif current_agent:
                     u_adj_amt = st.number_input("ပမာဏ (ကျပ်)", min_value=100, step=500, value=5000)
                     u_adj_note = st.text_input("မှတ်ချက်", value=f"Agent @{current_agent['username']}")
                     if st.form_submit_button("အတည်ပြုမည်", use_container_width=True):
+                        fresh_ag_w = get_agent_own_wallet_summary(store, current_agent, matches_lookup, store.get("results", {}))
                         t_user = next((u for u in agent_downline["users"] if u["username"] == target_u_name), None)
-                        if t_user:
+                        if float(fresh_ag_w["admin_funded_net"]) < float(u_adj_amt):
+                            st.error("Admin ဆီမှ ထည့်ဝင်ထားသော ငွေမလုံလောက်ပါ။ User ကို ငွေသွင်း/ထုတ် နိုင်ရန် Admin ထံမှ ငွေအရင်သွင်းပါ။")
+                        elif t_user:
                             now_iso = datetime.now(MMT_TZ).isoformat()
                             store.setdefault("transactions", []).append({
                                 "tx_id": f"AGT-U-{int(datetime.now().timestamp() * 1000)}",
@@ -2031,14 +2096,19 @@ elif current_agent:
                     if st_val == "PENDING":
                         b1, b2 = st.columns(2)
                         if b1.button("✅ အတည်ပြုမည်", key=f"ag_app_utx_{tx_id}", use_container_width=True):
-                            for item in store["transactions"]:
-                                if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
-                                    item["status"] = "APPROVED"
-                                    item["agent_id"] = current_agent["id"]
-                                    item["agent_username"] = current_agent["username"]
-                                    item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
-                            st.rerun()
+                            fresh_ag_w = get_agent_own_wallet_summary(store, current_agent, matches_lookup, store.get("results", {}))
+                            tx_amt = float(tx.get("amount", 0) or 0)
+                            if float(fresh_ag_w["admin_funded_net"]) < tx_amt:
+                                st.error("Admin ဆီမှ ထည့်ဝင်ထားသော ငွေမလုံလောက်ပါ။ User ကို ငွေသွင်း/ထုတ် မပြုလုပ်နိုင်ပါ။")
+                            else:
+                                for item in store["transactions"]:
+                                    if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
+                                        item["status"] = "APPROVED"
+                                        item["agent_id"] = current_agent["id"]
+                                        item["agent_username"] = current_agent["username"]
+                                        item["updated_at"] = datetime.now(MMT_TZ).isoformat()
+                                save_store(store)
+                                st.rerun()
                         if b2.button("❌ ငြင်းပယ်မည်", key=f"ag_rej_utx_{tx_id}", use_container_width=True):
                             for item in store["transactions"]:
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
