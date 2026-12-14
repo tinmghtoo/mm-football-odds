@@ -652,6 +652,21 @@ def find_agent_by_code(store: dict, agent_code: str) -> dict | None:
     return None
 
 
+def generate_unique_agent_code(store: dict, prefix: str = "AG", digits: int = 5) -> str:
+    existing_codes = {
+        get_agent_code(a)
+        for a in store.get("agents", []) or []
+        if isinstance(a, dict)
+    }
+    upper_bound = (10 ** digits) - 1
+    for _ in range(200):
+        num = int.from_bytes(os.urandom(4), "big") % upper_bound + 1
+        candidate = f"{prefix.upper()}{num:0{digits}d}"
+        if candidate not in existing_codes:
+            return candidate
+    return f"{prefix.upper()}{int(datetime.now().timestamp() * 1000) % 1000000:06d}"
+
+
 def get_agent_downline_summary(store: dict, agent: dict, matches_lookup: dict | None = None, results_map: dict | None = None) -> dict:
     aid = agent.get("id")
     auname = agent.get("username")
@@ -883,7 +898,7 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
 
     clean_code = re.sub(r"[^A-Z0-9_]", "", (agent_code or "").strip().upper())
     if not clean_code:
-        clean_code = f"AG{int(datetime.now().timestamp()) % 100000:05d}"
+        clean_code = generate_unique_agent_code(store)
 
     agents = store.setdefault("agents", [])
     if any((a.get("username") or "").lower() == clean_user for a in agents if isinstance(a, dict)):
@@ -2083,15 +2098,29 @@ if st.session_state.is_admin:
         st.caption("Agent လင့်ခ်: `?agent=1` သို့မဟုတ် `?mode=agent` (သို့မဟုတ် `AGENT_QUERY_KEY` သတ်မှတ်ထားပါက `?ak=...`)")
 
         with st.expander("➕ Agent အသစ်ဖန်တီးရန်"):
+            if "new_agent_code_draft" not in st.session_state:
+                st.session_state.new_agent_code_draft = generate_unique_agent_code(store)
+
+            g_col1, g_col2 = st.columns([3, 1.3])
+            g_col1.caption(f"လက်ရှိ Auto Code: `{st.session_state.new_agent_code_draft}`")
+            if g_col2.button("🎲 Code အသစ်ထုတ်မည်", key="btn_gen_ag_code", use_container_width=True):
+                st.session_state.new_agent_code_draft = generate_unique_agent_code(store)
+                st.rerun()
+
             with st.form("admin_create_agent_form", clear_on_submit=True):
                 ag_n = st.text_input("Agent အမည်")
                 ag_u = st.text_input("Agent Username")
-                ag_code_in = st.text_input("Agent Code (User များ ထည့်သွင်းရမည့် ကုဒ်)", placeholder="ဥပမာ - AG001")
+                ag_code_in = st.text_input(
+                    "Agent Code (User များ ထည့်သွင်းရမည့် ကုဒ်)",
+                    value=st.session_state.new_agent_code_draft,
+                    placeholder="ဥပမာ - AG00001",
+                )
                 ag_p = st.text_input("Agent ဖုန်းနံပါတ် (User များ ငွေသွင်း/ထုတ်ရမည့် နံပါတ်)")
                 ag_pw = st.text_input("Password (၆ လုံးအထက်)", type="password")
                 if st.form_submit_button("Agent ဖန်တီးမည်", use_container_width=True):
                     ok, msg = create_agent(store, ag_u, ag_pw, ag_n, ag_p, agent_code=ag_code_in)
                     if ok:
+                        st.session_state.new_agent_code_draft = generate_unique_agent_code(store)
                         st.success(msg)
                         st.rerun()
                     else:
