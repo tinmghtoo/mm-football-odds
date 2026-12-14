@@ -233,6 +233,67 @@ def is_duplicate_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
             return True
     return False
 
+def is_valid_tx_ref(ref_no: str, min_len: int = 6, max_len: int = 40) -> bool:
+    clean = re.sub(r"\s+", "", ref_no or "")
+    return bool(re.match(rf"^[A-Za-z0-9_-]{{{min_len},{max_len}}}$", clean))
+
+
+def is_valid_amount(val: object, min_val: float = 0.0, max_val: float = 1_000_000_000.0) -> bool:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    if num != num or num in (float("inf"), float("-inf")):
+        return False
+    return min_val <= num <= max_val
+
+
+def sanitize_store_schema(data: dict) -> dict:
+    if not isinstance(data, dict):
+        data = {}
+    clean = dict(data)
+    clean["odds"] = data.get("odds") if isinstance(data.get("odds"), dict) else {}
+    clean["results"] = data.get("results") if isinstance(data.get("results"), dict) else {}
+    clean["custom_matches"] = [x for x in (data.get("custom_matches") or []) if isinstance(x, dict)]
+    clean["slips"] = [x for x in (data.get("slips") or []) if isinstance(x, dict)]
+    clean["bet_ledger"] = [x for x in (data.get("bet_ledger") or []) if isinstance(x, dict)]
+    clean["users"] = [x for x in (data.get("users") or []) if isinstance(x, dict)]
+    clean["agents"] = [x for x in (data.get("agents") or []) if isinstance(x, dict)]
+    clean["transactions"] = [x for x in (data.get("transactions") or []) if isinstance(x, dict)]
+    clean["agent_transactions"] = [x for x in (data.get("agent_transactions") or []) if isinstance(x, dict)]
+    clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
+    return clean
+
+
+def append_audit_log(store: dict, actor: str, action: str, target: str, detail: str = "") -> None:
+    logs = store.setdefault("audit_logs", [])
+    if not isinstance(logs, list):
+        logs = []
+        store["audit_logs"] = logs
+    logs.append({
+        "at": datetime.now(MMT_TZ).isoformat(),
+        "actor": str(actor or "system")[:60],
+        "action": str(action or "")[:60],
+        "target": str(target or "")[:80],
+        "detail": str(detail or "")[:180],
+    })
+    if len(logs) > 500:
+        store["audit_logs"] = logs[-500:]
+
+
+def reset_session_on_role_change(target_role: str) -> None:
+    st.session_state.acc_cart = []
+    if target_role == "admin":
+        st.session_state.current_user = None
+        st.session_state.current_agent = None
+    elif target_role == "agent":
+        st.session_state.is_admin = False
+        st.session_state.current_user = None
+    elif target_role == "user":
+        st.session_state.is_admin = False
+        st.session_state.current_agent = None
+
+
 
 # ---------- Google Sheets Client ----------
 @st.cache_resource
@@ -322,6 +383,7 @@ DEFAULT_STORE = {
     "agents": [],
     "transactions": [],
     "agent_transactions": [],
+    "audit_logs": [],
 }
 
 
@@ -977,7 +1039,7 @@ def load_store() -> dict:
                         }
                         for s in loaded_slips if isinstance(s, dict) and s.get("legs")
                     ]
-                loaded = {
+                loaded = sanitize_store_schema({
                     "odds": data.get("odds", {}),
                     "results": data.get("results", {}),
                     "custom_matches": data.get("custom_matches", []),
@@ -987,7 +1049,8 @@ def load_store() -> dict:
                     "agents": data.get("agents", []),
                     "transactions": data.get("transactions", []),
                     "agent_transactions": data.get("agent_transactions", []),
-                }
+                    "audit_logs": data.get("audit_logs", []),
+                })
                 if data.get("pin_salt") and data.get("pin_hash"):
                     loaded["pin_salt"] = data["pin_salt"]
                     loaded["pin_hash"] = data["pin_hash"]
@@ -997,7 +1060,8 @@ def load_store() -> dict:
                     loaded["pin_hash"] = h_val
                 return loaded
     except Exception as e:
-        st.error(f"Google Sheet ဖတ်မရပါ: {e}")
+        print(f"[ERROR] load_store failed: {type(e).__name__}: {e}")
+        st.error("Google Sheet မှ Data ဖတ်ရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
 
     default_copy = json.loads(json.dumps(DEFAULT_STORE))
     save_store(default_copy)
@@ -1007,7 +1071,8 @@ def load_store() -> dict:
 def save_store(store: dict) -> None:
     try:
         ws = get_worksheet()
-        raw_json = json.dumps(store, ensure_ascii=False)
+        clean_store = sanitize_store_schema(store)
+        raw_json = json.dumps(clean_store, ensure_ascii=False)
         parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
         rows = [["id", "chunk", "data"]]
         for idx, part in enumerate(parts):
@@ -1015,7 +1080,8 @@ def save_store(store: dict) -> None:
         ws.clear()
         ws.update(range_name="A1", values=rows)
     except Exception as e:
-        st.error(f"Google Sheet သိမ်းမရပါ: {e}")
+        print(f"[ERROR] save_store failed: {type(e).__name__}: {e}")
+        st.error("Google Sheet သို့ Data သိမ်းဆည်းရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -1395,18 +1461,26 @@ if st.session_state.current_user:
     )
     if not matched_u or matched_u.get("status", "active") != "active":
         st.session_state.current_user = None
+        st.session_state.acc_cart = []
     else:
         st.session_state.current_user = matched_u
 
 if st.session_state.current_agent:
+    st.session_state.current_user = None
     matched_a = next(
         (a for a in store.get("agents", []) if isinstance(a, dict) and a.get("id") == st.session_state.current_agent.get("id")),
         None,
     )
     if not matched_a or matched_a.get("status", "active") != "active":
         st.session_state.current_agent = None
+        st.session_state.acc_cart = []
     else:
         st.session_state.current_agent = matched_a
+
+if st.session_state.is_admin:
+    st.session_state.current_user = None
+    st.session_state.current_agent = None
+    st.session_state.acc_cart = []
 
 current_user = st.session_state.current_user
 current_agent = st.session_state.current_agent
@@ -1486,6 +1560,7 @@ with st.sidebar:
                             user_obj, msg = authenticate_user(store, l_user, l_pass)
                             if user_obj:
                                 clear_failed_attempts("user_login")
+                                reset_session_on_role_change("user")
                                 st.session_state.current_user = user_obj
                                 st.rerun()
                             else:
@@ -1542,6 +1617,7 @@ with st.sidebar:
                         ag_obj, ag_msg = authenticate_agent(store, ag_user, ag_pass)
                         if ag_obj:
                             clear_failed_attempts("agent_login")
+                            reset_session_on_role_change("agent")
                             st.session_state.current_agent = ag_obj
                             st.rerun()
                         else:
@@ -1559,8 +1635,10 @@ with st.sidebar:
                     st.error(f"⛔ {wait_pin} စက္ကန့် စောင့်ပါ။")
                 elif verify_and_upgrade_admin_pin(store, pin_input):
                     clear_failed_attempts("admin_pin")
+                    reset_session_on_role_change("admin")
                     st.session_state.is_admin = True
-                    st.session_state.current_agent = None
+                    append_audit_log(store, "admin", "ADMIN_LOGIN", "portal", "Admin PIN verified")
+                    save_store(store)
                     st.rerun()
                 else:
                     record_failed_attempt("admin_pin")
@@ -1989,18 +2067,30 @@ if st.session_state.is_admin:
                     if st_val == "PENDING":
                         b1, b2 = st.columns(2)
                         if b1.button("✅ အတည်ပြုမည်", key=f"app_atx_{tx_id}", use_container_width=True):
-                            for item in store["agent_transactions"]:
+                            latest = load_store()
+                            updated = False
+                            for item in latest.get("agent_transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                     item["status"] = "APPROVED"
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
+                                    updated = True
+                            if updated:
+                                append_audit_log(latest, "admin", "APPROVE_AGENT_TX", tx_id, f"@{tx.get('agent_username')} {tx.get('tx_type')} {amt_val:,.0f}")
+                                save_store(latest)
+                                st.session_state.store = latest
                             st.rerun()
                         if b2.button("❌ ငြင်းပယ်မည်", key=f"rej_atx_{tx_id}", use_container_width=True):
-                            for item in store["agent_transactions"]:
+                            latest = load_store()
+                            updated = False
+                            for item in latest.get("agent_transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                     item["status"] = "REJECTED"
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
+                                    updated = True
+                            if updated:
+                                append_audit_log(latest, "admin", "REJECT_AGENT_TX", tx_id, f"@{tx.get('agent_username')} {tx.get('tx_type')} {amt_val:,.0f}")
+                                save_store(latest)
+                                st.session_state.store = latest
                             st.rerun()
 
     with tab4:
@@ -2079,18 +2169,39 @@ if st.session_state.is_admin:
                     if st_val == "PENDING":
                         b1, b2 = st.columns(2)
                         if b1.button("✅ အတည်ပြုမည်", key=f"adm_app_dutx_{tx_id}", use_container_width=True):
-                            for item in store["transactions"]:
+                            latest = load_store()
+                            updated = False
+                            for item in latest.get("transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
+                                    if item.get("tx_type") == "WITHDRAW":
+                                        u_ref = next(
+                                            (u for u in latest.get("users", []) if u.get("id") == item.get("user_id") or u.get("username") == item.get("username")),
+                                            {"id": item.get("user_id"), "username": item.get("username")},
+                                        )
+                                        cur_bal = float(get_user_wallet_summary(latest, u_ref, matches_lookup)["balance"])
+                                        if cur_bal < float(item.get("amount", 0) or 0):
+                                            st.error("User လက်ကျန်ငွေ မလုံလောက်ပါ။")
+                                            st.stop()
                                     item["status"] = "APPROVED"
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
+                                    updated = True
+                            if updated:
+                                append_audit_log(latest, "admin", "APPROVE_USER_TX", tx_id, f"@{tx.get('username')} {tx.get('tx_type')} {float(tx.get('amount', 0)):,.0f}")
+                                save_store(latest)
+                                st.session_state.store = latest
                             st.rerun()
                         if b2.button("❌ ငြင်းပယ်မည်", key=f"adm_rej_dutx_{tx_id}", use_container_width=True):
-                            for item in store["transactions"]:
+                            latest = load_store()
+                            updated = False
+                            for item in latest.get("transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                     item["status"] = "REJECTED"
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
+                                    updated = True
+                            if updated:
+                                append_audit_log(latest, "admin", "REJECT_USER_TX", tx_id, f"@{tx.get('username')} {tx.get('tx_type')} {float(tx.get('amount', 0)):,.0f}")
+                                save_store(latest)
+                                st.session_state.store = latest
                             st.rerun()
 
     with tab5:
@@ -2332,8 +2443,22 @@ if st.session_state.is_admin:
                             ]
                             if st.session_state.get("current_user") and st.session_state["current_user"].get("id") == uid:
                                 st.session_state["current_user"] = None
+                            append_audit_log(store, "admin", "DELETE_USER", f"@{uname}", f"id={uid}")
                             save_store(store)
                             st.rerun()
+
+        st.divider()
+        st.subheader("🛡️ Security Audit Log (နောက်ဆုံး ၅၀)")
+        audit_entries = [x for x in store.get("audit_logs", []) if isinstance(x, dict)]
+        if not audit_entries:
+            st.caption("Audit log မှတ်တမ်း မရှိသေးပါ။")
+        else:
+            for log_item in reversed(audit_entries[-50:]):
+                st.caption(
+                    f"`{log_item.get('at', '')[:19]}` • **{html.escape(str(log_item.get('actor', '')))}** "
+                    f"→ `{html.escape(str(log_item.get('action', '')))}` • `{html.escape(str(log_item.get('target', '')))}` "
+                    f"{html.escape(str(log_item.get('detail', '')))}"
+                )
 
 elif current_agent:
     ag_top_c1, ag_top_c2 = st.columns([4, 1.2])
@@ -2589,27 +2714,47 @@ elif current_agent:
                     if st_val == "PENDING":
                         b1, b2 = st.columns(2)
                         if b1.button("✅ အတည်ပြုမည်", key=f"ag_app_utx_{tx_id}", use_container_width=True):
-                            fresh_ag_w = get_agent_own_wallet_summary(store, current_agent)
+                            latest = load_store()
+                            fresh_ag_w = get_agent_own_wallet_summary(latest, current_agent, matches_lookup, latest.get("results", {}))
                             tx_amt = float(tx.get("amount", 0) or 0)
                             if tx.get("tx_type") == "DEPOSIT" and float(fresh_ag_w["balance"]) < tx_amt:
                                 st.error("Agent လက်ကျန်ငွေ မလုံလောက်ပါ။ Admin ထံမှ ငွေအရင်သွင်းပါ။")
                             else:
-                                for item in store["transactions"]:
+                                updated = False
+                                for item in latest.get("transactions", []):
                                     if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
+                                        if item.get("tx_type") == "WITHDRAW":
+                                            u_ref = next(
+                                                (u for u in latest.get("users", []) if u.get("id") == item.get("user_id") or u.get("username") == item.get("username")),
+                                                {"id": item.get("user_id"), "username": item.get("username")},
+                                            )
+                                            if float(get_user_wallet_summary(latest, u_ref, matches_lookup)["balance"]) < float(item.get("amount", 0) or 0):
+                                                st.error("User လက်ကျန်ငွေ မလုံလောက်ပါ။")
+                                                st.stop()
                                         item["status"] = "APPROVED"
                                         item["agent_id"] = current_agent["id"]
                                         item["agent_username"] = current_agent["username"]
                                         item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                                save_store(store)
+                                        updated = True
+                                if updated:
+                                    append_audit_log(latest, f"agent:{current_agent['username']}", "APPROVE_USER_TX", tx_id, f"@{tx.get('username')} {tx.get('tx_type')} {tx_amt:,.0f}")
+                                    save_store(latest)
+                                    st.session_state.store = latest
                                 st.rerun()
                         if b2.button("❌ ငြင်းပယ်မည်", key=f"ag_rej_utx_{tx_id}", use_container_width=True):
-                            for item in store["transactions"]:
+                            latest = load_store()
+                            updated = False
+                            for item in latest.get("transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
                                     item["status"] = "REJECTED"
                                     item["agent_id"] = current_agent["id"]
                                     item["agent_username"] = current_agent["username"]
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
-                            save_store(store)
+                                    updated = True
+                            if updated:
+                                append_audit_log(latest, f"agent:{current_agent['username']}", "REJECT_USER_TX", tx_id, f"@{tx.get('username')} {tx.get('tx_type')} {float(tx.get('amount', 0) or 0):,.0f}")
+                                save_store(latest)
+                                st.session_state.store = latest
                             st.rerun()
 
     with ag_tab4:
@@ -2644,8 +2789,8 @@ elif current_agent:
                             st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
                         elif not ad_name.strip():
                             st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
-                        elif not clean_ref:
-                            st.error("Transaction ID အပြည့်အစုံ ထည့်ပါ။")
+                        elif not clean_ref or not is_valid_tx_ref(clean_ref):
+                            st.error("Transaction ID ပုံစံ မမှန်ကန်ပါ (အက္ခရာ/ဂဏန်း ၆ လုံးမှ ၄၀ လုံးအတွင်း ထည့်ပါ)။")
                         elif ad_phone.strip() and not is_valid_mm_phone(ad_phone):
                             st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                         else:
@@ -2784,33 +2929,39 @@ else:
                     st.info(f"💰 အပြည့်နိုင်လျှင်ရမည် ({acc_fee_pct}% ဖြတ်ပြီး): **{est_net:,.0f} ကျပ်**")
                     col_a1, col_a2 = st.columns(2)
                     if col_a1.button("✅ မောင်းတင်မည်", key="btn_submit_acc_live", use_container_width=True):
-                        fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
+                        latest = load_store()
+                        fresh_u_obj = next(
+                            (x for x in latest.get("users", []) if x.get("id") == current_user.get("id")),
+                            current_user,
+                        )
+                        fresh_wallet = get_user_wallet_summary(latest, fresh_u_obj, matches_lookup)
                         closed_legs = [
                             x for x in st.session_state.acc_cart
-                            if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))[0]
+                            if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), latest.get("results", {}))[0]
                         ]
                         if len(st.session_state.acc_cart) > MAX_ACC_LEGS:
                             st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
                         elif closed_legs:
                             st.error("ကြေးပိတ်ပြီးသော ပွဲပါဝင်နေပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
-                        elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
+                        elif not is_valid_amount(acc_stake, 100.0) or float(acc_stake) > fresh_wallet["balance"]:
                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                         else:
                             acc_slip = {
                                 "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
-                                "user_id": current_user["id"],
-                                "username": current_user["username"],
-                                "user_name": current_user.get("full_name") or current_user["username"],
-                                "agent_id": current_user.get("agent_id"),
-                                "agent_username": current_user.get("agent_username"),
+                                "user_id": fresh_u_obj["id"],
+                                "username": fresh_u_obj["username"],
+                                "user_name": fresh_u_obj.get("full_name") or fresh_u_obj["username"],
+                                "agent_id": fresh_u_obj.get("agent_id"),
+                                "agent_username": fresh_u_obj.get("agent_username"),
                                 "bet_mode": "ACCUMULATOR",
                                 "legs": list(st.session_state.acc_cart),
                                 "stake": float(acc_stake),
                                 "picked_at": datetime.now(MMT_TZ).isoformat(),
                             }
-                            store["slips"].append(acc_slip)
-                            record_slip_in_ledger(store, acc_slip)
-                            save_store(store)
+                            latest["slips"].append(acc_slip)
+                            record_slip_in_ledger(latest, acc_slip)
+                            save_store(latest)
+                            st.session_state.store = latest
                             st.session_state.acc_cart = []
                             st.success("မောင်းစလစ် တင်ပြီးပါပြီ။")
                             st.rerun()
@@ -2951,28 +3102,34 @@ else:
                                         key=f"sstake_{mid}",
                                     )
                                     if st.button("1️⃣ Single တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
-                                        now_closed, now_reason = is_betting_closed(m, mid, store.get("results", {}), BET_CUTOFF_MINUTES)
-                                        fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
+                                        latest = load_store()
+                                        now_closed, now_reason = is_betting_closed(m, mid, latest.get("results", {}), BET_CUTOFF_MINUTES)
+                                        fresh_u_obj = next(
+                                            (x for x in latest.get("users", []) if x.get("id") == current_user.get("id")),
+                                            current_user,
+                                        )
+                                        fresh_wallet = get_user_wallet_summary(latest, fresh_u_obj, matches_lookup)
                                         if now_closed:
                                             st.error(now_reason)
-                                        elif float(single_stake) <= 0 or float(single_stake) > fresh_wallet["balance"]:
+                                        elif not is_valid_amount(single_stake, 100.0) or float(single_stake) > fresh_wallet["balance"]:
                                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                                         else:
                                             sgl_slip = {
                                                 "slip_id": f"SGL-{int(datetime.now().timestamp() * 1000)}",
-                                                "user_id": current_user["id"],
-                                                "username": current_user["username"],
-                                                "user_name": current_user.get("full_name") or current_user["username"],
-                                                "agent_id": current_user.get("agent_id"),
-                                                "agent_username": current_user.get("agent_username"),
+                                                "user_id": fresh_u_obj["id"],
+                                                "username": fresh_u_obj["username"],
+                                                "user_name": fresh_u_obj.get("full_name") or fresh_u_obj["username"],
+                                                "agent_id": fresh_u_obj.get("agent_id"),
+                                                "agent_username": fresh_u_obj.get("agent_username"),
                                                 "bet_mode": "SINGLE",
                                                 "legs": [leg_payload],
                                                 "stake": float(single_stake),
                                                 "picked_at": datetime.now(MMT_TZ).isoformat(),
                                             }
-                                            store["slips"].append(sgl_slip)
-                                            record_slip_in_ledger(store, sgl_slip)
-                                            save_store(store)
+                                            latest["slips"].append(sgl_slip)
+                                            record_slip_in_ledger(latest, sgl_slip)
+                                            save_store(latest)
+                                            st.session_state.store = latest
                                             st.success("Single Bet တင်ပြီးပါပြီ။")
                                             st.rerun()
 
@@ -3140,8 +3297,8 @@ else:
                                 st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
                             elif not dep_sender_name.strip():
                                 st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
-                            elif not clean_ref:
-                                st.error("Transaction ID အပြည့်အစုံ ထည့်ပါ။")
+                            elif not clean_ref or not is_valid_tx_ref(clean_ref):
+                                st.error("Transaction ID ပုံစံ မမှန်ကန်ပါ (အက္ခရာ/ဂဏန်း ၆ လုံးမှ ၄၀ လုံးအတွင်း ထည့်ပါ)။")
                             elif dep_sender_phone.strip() and not is_valid_mm_phone(dep_sender_phone):
                                 st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                             elif is_duplicate_deposit_ref(store, dep_method, clean_ref):
