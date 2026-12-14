@@ -127,8 +127,10 @@ MIN_WITHDRAW_MMK = 10000
 USER_SLIP_HISTORY_LIMIT = 20
 ADMIN_SLIP_HISTORY_LIMIT = 100
 MAX_ACC_LEGS = 12
-SINGLE_WIN_FEE_RATE = 0.05  # Single နိုင်လျှင် 5% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
-ACC_WIN_FEE_RATE = 0.15     # မောင်းနိုင်လျှင် 15% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
+SINGLE_WIN_FEE_RATE = 0.05       # Single နိုင်လျှင် 5% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
+ACC_WIN_FEE_RATE = 0.15          # မောင်းနိုင်လျှင် 15% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
+AGENT_DEPOSIT_BONUS_RATE = 0.40  # Admin ထံ Agent ငွေသွင်းလျှင် 40% ပိုရမည်
+AGENT_WITHDRAW_DEDUCT_RATE = 0.40  # Admin ထံမှ Agent ငွေထုတ်လျှင် 40% နုတ်မည်
 
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
@@ -724,6 +726,18 @@ def get_agent_downline_summary(store: dict, agent: dict, matches_lookup: dict | 
     }
 
 
+def calc_agent_deposit_credit(base_amount: float) -> tuple[float, float]:
+    base_val = round(float(base_amount or 0.0), 2)
+    bonus_val = round(base_val * AGENT_DEPOSIT_BONUS_RATE, 2)
+    return bonus_val, round(base_val + bonus_val, 2)
+
+
+def calc_agent_withdraw_payout(wallet_amount: float) -> tuple[float, float]:
+    w_val = round(float(wallet_amount or 0.0), 2)
+    deduct_val = round(w_val * AGENT_WITHDRAW_DEDUCT_RATE, 2)
+    return deduct_val, round(max(0.0, w_val - deduct_val), 2)
+
+
 def get_agent_own_wallet_summary(store: dict, agent: dict, matches_lookup: dict | None = None, results_map: dict | None = None) -> dict:
     aid = agent.get("id")
     auname = agent.get("username")
@@ -732,37 +746,59 @@ def get_agent_own_wallet_summary(store: dict, agent: dict, matches_lookup: dict 
         t for t in store.get("agent_transactions", [])
         if isinstance(t, dict) and (t.get("agent_id") == aid or t.get("agent_username") == auname)
     ]
-    approved_deposit = sum(
+
+    def _dep_credited(tx_obj: dict) -> float:
+        if tx_obj.get("credited_amount") is not None:
+            return float(tx_obj.get("credited_amount") or 0.0)
+        _, total_c = calc_agent_deposit_credit(float(tx_obj.get("amount", 0) or 0))
+        return total_c
+
+    def _wd_net_payout(tx_obj: dict) -> float:
+        if tx_obj.get("net_payout") is not None:
+            return float(tx_obj.get("net_payout") or 0.0)
+        _, net_p = calc_agent_withdraw_payout(float(tx_obj.get("amount", 0) or 0))
+        return net_p
+
+    approved_deposit_base = sum(
         float(t.get("amount", 0) or 0)
         for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "APPROVED"
     )
-    pending_deposit = sum(
-        float(t.get("amount", 0) or 0)
+    approved_deposit = round(sum(
+        _dep_credited(t)
+        for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "APPROVED"
+    ), 2)
+    pending_deposit = round(sum(
+        _dep_credited(t)
         for t in txs if t.get("tx_type") == "DEPOSIT" and t.get("status") == "PENDING"
-    )
-    reserved_withdraw = sum(
+    ), 2)
+    reserved_withdraw = round(sum(
         float(t.get("amount", 0) or 0)
         for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") in ("APPROVED", "PENDING")
-    )
-    approved_withdraw = sum(
+    ), 2)
+    approved_withdraw = round(sum(
         float(t.get("amount", 0) or 0)
         for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
-    )
+    ), 2)
+    approved_withdraw_net_paid = round(sum(
+        _wd_net_payout(t)
+        for t in txs if t.get("tx_type") == "WITHDRAW" and t.get("status") == "APPROVED"
+    ), 2)
 
     downline = get_agent_downline_summary(store, agent, matches_lookup=None, results_map=None)
     approved_user_dep = float(downline.get("approved_user_dep") or 0.0)
     approved_user_wd = float(downline.get("approved_user_wd") or 0.0)
     admin_funded_net = round(approved_deposit - reserved_withdraw, 2)
-    # Agent လက်ကျန်ငွေ = Admin ထံမှသွင်းငွေ - Admin ထံထုတ်ငွေ - User ထံထည့်ပေးငွေ + User ထံမှပြန်နုတ်/ထုတ်ငွေ
     balance = round(admin_funded_net - approved_user_dep + approved_user_wd, 2)
     return {
         "balance": balance,
         "admin_funded_net": admin_funded_net,
         "approved_user_dep": approved_user_dep,
         "approved_user_wd": approved_user_wd,
+        "approved_deposit_base": approved_deposit_base,
         "approved_deposit": approved_deposit,
         "pending_deposit": pending_deposit,
         "approved_withdraw": approved_withdraw,
+        "approved_withdraw_net_paid": approved_withdraw_net_paid,
         "reserved_withdraw": reserved_withdraw,
     }
 
@@ -1377,8 +1413,8 @@ st.session_state.acc_cart = [
 ][:MAX_ACC_LEGS]
 
 user_wallet = get_user_wallet_summary(store, current_user, matches_lookup) if current_user else None
-agent_own_wallet = get_agent_own_wallet_summary(store, current_agent, matches_lookup, store.get('results', {})) if current_agent else None
-agent_downline = get_agent_downline_summary(store, current_agent, matches_lookup, store.get('results', {})) if current_agent else None
+agent_own_wallet = get_agent_own_wallet_summary(store, current_agent, matches_lookup, store.get("results", {})) if current_agent else None
+agent_downline = get_agent_downline_summary(store, current_agent, matches_lookup, store.get("results", {})) if current_agent else None
 
 st.title("⚽ MM Football Odds & Fixtures")
 
@@ -1602,14 +1638,18 @@ if st.session_state.is_admin:
         and t.get("user_id") not in _ag_bound_uids
         and (t.get("username") or "").lower() not in _ag_bound_unames
     )
+    all_users_count = len([u for u in store.get("users", []) if isinstance(u, dict)])
     ag_tx_label = f"💳 Agent ငွေစာရင်း ({pending_ag_tx_count})" if pending_ag_tx_count else "💳 Agent ငွေစာရင်း"
     direct_u_tx_label = f"💰 User ငွေစာရင်း ({pending_direct_u_tx_count})" if pending_direct_u_tx_count else "💰 User ငွေစာရင်း"
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    users_tab_label = f"👥 User များ ({all_users_count})" if all_users_count else "👥 User များ"
+
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "📅 ပွဲစဉ်များ",
         "📋 စလစ်များ",
         ag_tx_label,
         direct_u_tx_label,
         "🤝 Agent များ",
+        users_tab_label,
     ])
 
     with tab1:
@@ -1767,8 +1807,16 @@ if st.session_state.is_admin:
                         st.rerun()
 
     with tab2:
-        st.subheader(f"📋 စလစ်များ (အများဆုံး {ADMIN_SLIP_HISTORY_LIMIT} စောင်)")
-        slips = [s for s in store.get("slips", []) if s.get("legs")]
+        st.subheader(f"📋 Admin တိုက်ရိုက် User စလစ်များ (အများဆုံး {ADMIN_SLIP_HISTORY_LIMIT} စောင်)")
+        slips = [
+            s for s in store.get("slips", [])
+            if isinstance(s, dict)
+            and s.get("legs")
+            and not s.get("agent_id")
+            and not s.get("agent_username")
+            and s.get("user_id") not in _ag_bound_uids
+            and (s.get("username") or "").lower() not in _ag_bound_unames
+        ]
         if not slips:
             st.info("စလစ် မရှိသေးပါ။")
         else:
@@ -1819,6 +1867,7 @@ if st.session_state.is_admin:
 
     with tab3:
         st.subheader("💳 Agent နှင့် Admin ကြား ငွေစာရင်း (သီးသန့်)")
+        st.caption("💡 စည်းမျဉ်း: Agent ငွေသွင်းလျှင် **+40%** အပိုထည့်ပေးမည်ဖြစ်ပြီး၊ Agent ငွေထုတ်လျှင် **-40%** နုတ်ယူ၍ ရှင်းပေးပါမည်။")
         all_ag_txs = [t for t in store.get("agent_transactions", []) if isinstance(t, dict)]
         agents_list = store.get("agents", [])
 
@@ -1828,7 +1877,7 @@ if st.session_state.is_admin:
             else:
                 with st.form("admin_manual_agent_tx_form", clear_on_submit=True):
                     target_ag_uname = st.selectbox("Agent", [a["username"] for a in agents_list])
-                    ag_adj_type = st.selectbox("အမျိုးအစား", ["DEPOSIT", "WITHDRAW"], key="a_adj_t", format_func=lambda x: "📥 Agent သို့ ငွေထည့်" if x == "DEPOSIT" else "📤 Agent ထံမှ ငွေနုတ်")
+                    ag_adj_type = st.selectbox("အမျိုးအစား", ["DEPOSIT", "WITHDRAW"], key="a_adj_t", format_func=lambda x: "📥 Agent သို့ ငွေထည့် (+40% ပိုရမည်)" if x == "DEPOSIT" else "📤 Agent ထံမှ ငွေနုတ် (-40% နုတ်မည်)")
                     ag_adj_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay", "Admin Adjust"], key="a_adj_m")
                     ag_adj_amount = st.number_input("ပမာဏ (ကျပ်)", min_value=100, step=500, value=10000, key="a_adj_a")
                     ag_adj_note = st.text_input("မှတ်ချက်", value="Admin Agent Adjust", key="a_adj_n")
@@ -1836,6 +1885,13 @@ if st.session_state.is_admin:
                         target_ag = next((a for a in agents_list if a["username"] == target_ag_uname), None)
                         if target_ag:
                             now_iso = datetime.now(MMT_TZ).isoformat()
+                            base_a = float(ag_adj_amount)
+                            if ag_adj_type == "DEPOSIT":
+                                bonus_a, credited_a = calc_agent_deposit_credit(base_a)
+                                deduct_a, net_pay_a = 0.0, 0.0
+                            else:
+                                bonus_a, credited_a = 0.0, 0.0
+                                deduct_a, net_pay_a = calc_agent_withdraw_payout(base_a)
                             store.setdefault("agent_transactions", []).append({
                                 "tx_id": f"AGT-ADM-{int(datetime.now().timestamp() * 1000)}",
                                 "agent_id": target_ag["id"],
@@ -1843,7 +1899,11 @@ if st.session_state.is_admin:
                                 "agent_name": target_ag.get("full_name") or target_ag["username"],
                                 "tx_type": ag_adj_type,
                                 "method": ag_adj_method,
-                                "amount": float(ag_adj_amount),
+                                "amount": base_a,
+                                "bonus_amount": bonus_a,
+                                "credited_amount": credited_a,
+                                "deduct_amount": deduct_a,
+                                "net_payout": net_pay_a,
                                 "account_name": "Admin",
                                 "account_phone": "-",
                                 "ref_no": "ADMIN",
@@ -1880,16 +1940,31 @@ if st.session_state.is_admin:
 
             for tx in filtered_ag_txs:
                 tx_id = tx.get("tx_id")
-                t_type_lbl = "📥 Agent ငွေသွင်း" if tx.get("tx_type") == "DEPOSIT" else "📤 Agent ငွေထုတ်"
+                is_dep = (tx.get("tx_type") == "DEPOSIT")
+                t_type_lbl = "📥 Agent ငွေသွင်း" if is_dep else "📤 Agent ငွေထုတ်"
                 st_val = tx.get("status", "PENDING")
                 created_str = datetime.fromisoformat(tx["created_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
+                amt_val = float(tx.get("amount", 0) or 0)
+                if is_dep:
+                    b_val, c_val = calc_agent_deposit_credit(amt_val)
+                    if tx.get("credited_amount") is not None:
+                        c_val = float(tx.get("credited_amount"))
+                        b_val = round(c_val - amt_val, 2)
+                    calc_line = f"သွင်းငွေ: **{amt_val:,.0f}** + 40% အပို (**{b_val:,.0f}**) = Agent ရရှိငွေ: **{c_val:,.0f} ကျပ်**"
+                else:
+                    d_val, p_val = calc_agent_withdraw_payout(amt_val)
+                    if tx.get("net_payout") is not None:
+                        p_val = float(tx.get("net_payout"))
+                        d_val = round(amt_val - p_val, 2)
+                    calc_line = f"ထုတ်ငွေ: **{amt_val:,.0f}** - 40% နုတ် (**{d_val:,.0f}**) = Admin လွှဲပေးရမည့်ငွေ: **{p_val:,.0f} ကျပ်**"
 
                 with st.container(border=True):
                     c1, c2 = st.columns([3, 2])
                     c1.markdown(
                         f"**{t_type_lbl}** — Agent `@{tx.get('agent_username')}` | "
-                        f"`{tx.get('method')}` | **{tx.get('amount', 0):,.0f} ကျပ်**"
+                        f"`{tx.get('method')}`"
                     )
+                    c1.markdown(calc_line)
                     c2.markdown(f"<div style='text-align:right;'><code>{st_val}</code></div>", unsafe_allow_html=True)
                     st.caption(
                         f"{tx.get('account_name')} ({tx.get('account_phone')}) | "
@@ -1919,8 +1994,6 @@ if st.session_state.is_admin:
             u for u in store.get("users", [])
             if isinstance(u, dict) and not u.get("agent_id") and not u.get("agent_username")
         ]
-        direct_uids = {u.get("id") for u in direct_users if u.get("id")}
-        direct_unames = {(u.get("username") or "").lower() for u in direct_users if u.get("username")}
 
         with st.expander("➕ Agent မရှိသော User ထံ ငွေတိုက်ရိုက် ထည့်ရန် / နုတ်ရန်"):
             if not direct_users:
@@ -2073,6 +2146,165 @@ if st.session_state.is_admin:
                         ]
                         save_store(store)
                         st.rerun()
+
+    with tab6:
+        st.subheader("👥 User များ စီမံရန် (ပြင်ဆင် / ဖျက်ပစ်)")
+
+        users_list = [u for u in store.get("users", []) if isinstance(u, dict)]
+        if not users_list:
+            st.info("User အကောင့် မရှိသေးပါ။")
+        else:
+            agent_by_id = {a.get("id"): a for a in store.get("agents", []) if isinstance(a, dict)}
+            agent_options = ["NONE"] + [a.get("id") for a in store.get("agents", []) if isinstance(a, dict) and a.get("id")]
+
+            def _fmt_agent_opt(aid_val: str) -> str:
+                if aid_val == "NONE":
+                    return "Admin တိုက်ရိုက် (Agent မရှိ)"
+                ag_obj = agent_by_id.get(aid_val) or {}
+                return f"@{ag_obj.get('username', aid_val)} ({get_agent_code(ag_obj)})"
+
+            u_col1, u_col2 = st.columns([2, 1.5])
+            u_search = u_col1.text_input("🔍 Username / အမည် / ဖုန်း ရှာရန်", placeholder="ရှာလိုသည့်စာသား ရိုက်ထည့်ပါ").strip().lower()
+            u_scope = u_col2.selectbox(
+                "အမျိုးအစား",
+                ["ALL", "DIRECT", "AGENT"],
+                format_func=lambda x: {"ALL": "အားလုံး", "DIRECT": "Admin တိုက်ရိုက် User", "AGENT": "Agent အောက် User"}[x],
+            )
+
+            matched_users = []
+            for u in users_list:
+                has_ag = bool(u.get("agent_id") or u.get("agent_username"))
+                if u_scope == "DIRECT" and has_ag:
+                    continue
+                if u_scope == "AGENT" and not has_ag:
+                    continue
+                haystack = f"{u.get('username', '')} {u.get('full_name', '')} {u.get('phone', '')}".lower()
+                if u_search and u_search not in haystack:
+                    continue
+                matched_users.append(u)
+
+            if not matched_users:
+                st.info("ကိုက်ညီသော User မရှိပါ။")
+            else:
+                for u in matched_users:
+                    uid = u.get("id")
+                    uname = u.get("username", "")
+                    u_idx = next((i for i, item in enumerate(store.get("users", [])) if isinstance(item, dict) and item.get("id") == uid), None)
+                    if u_idx is None:
+                        continue
+
+                    uw = get_user_wallet_summary(store, u, matches_lookup)
+                    ustatus = u.get("status", "active")
+                    ag_label = f"Agent: `@{u.get('agent_username')}`" if u.get("agent_username") else "Admin တိုက်ရိုက်"
+
+                    with st.container(border=True):
+                        c1, c2 = st.columns([3, 2])
+                        c1.markdown(f"**{html.escape(str(u.get('full_name') or uname))}** (`@{html.escape(str(uname))}`) • {ag_label}")
+                        c1.caption(
+                            f"📞 `{u.get('phone') or '-'}` • 💰 လက်ကျန်ငွေ: **{uw['balance']:,.0f} ကျပ်** • "
+                            f"📥 သွင်းပြီး: {uw['approved_deposit']:,.0f} • 📤 ထုတ်ပြီး: {uw['approved_withdraw']:,.0f}"
+                        )
+                        c2.markdown(f"<div style='text-align:right;'><code>{'ACTIVE' if ustatus == 'active' else 'SUSPENDED'}</code></div>", unsafe_allow_html=True)
+
+                        with st.expander("✏️ အချက်အလက် ပြင်မည်"):
+                            with st.form(f"adm_edit_user_{uid}"):
+                                e_name = st.text_input("အမည်", value=u.get("full_name") or "")
+                                e_phone = st.text_input("ဖုန်းနံပါတ်", value=u.get("phone") or "")
+                                e_status = st.selectbox(
+                                    "Status",
+                                    ["active", "suspended"],
+                                    index=0 if ustatus == "active" else 1,
+                                    format_func=lambda s: "ACTIVE (အသုံးပြုနိုင်)" if s == "active" else "SUSPENDED (ပိတ်ထား)",
+                                )
+                                cur_ag_id = u.get("agent_id") if u.get("agent_id") in agent_by_id else "NONE"
+                                e_ag_id = st.selectbox(
+                                    "ချိတ်ဆက်ထားသော Agent",
+                                    agent_options,
+                                    index=agent_options.index(cur_ag_id),
+                                    format_func=_fmt_agent_opt,
+                                )
+
+                                if st.form_submit_button("💾 ပြင်ဆင်ချက် သိမ်းမည်", use_container_width=True):
+                                    clean_p = (e_phone or "").strip()
+                                    if clean_p and not is_valid_mm_phone(clean_p):
+                                        st.error("ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ (ဥပမာ - 09xxxxxxxxx)။")
+                                    else:
+                                        chosen_ag = agent_by_id.get(e_ag_id) if e_ag_id != "NONE" else None
+                                        new_ag_id = chosen_ag.get("id") if chosen_ag else None
+                                        new_ag_uname = chosen_ag.get("username") if chosen_ag else None
+
+                                        store["users"][u_idx]["full_name"] = (e_name or "").strip()[:50] or uname
+                                        store["users"][u_idx]["phone"] = clean_p
+                                        store["users"][u_idx]["status"] = e_status
+                                        store["users"][u_idx]["agent_id"] = new_ag_id
+                                        store["users"][u_idx]["agent_username"] = new_ag_uname
+
+                                        u_lower = uname.lower()
+                                        for tx_item in store.get("transactions", []):
+                                            if isinstance(tx_item, dict) and (
+                                                tx_item.get("user_id") == uid or (tx_item.get("username") or "").lower() == u_lower
+                                            ):
+                                                tx_item["agent_id"] = new_ag_id
+                                                tx_item["agent_username"] = new_ag_uname
+                                        for slip_item in store.get("slips", []):
+                                            if isinstance(slip_item, dict) and (
+                                                slip_item.get("user_id") == uid or (slip_item.get("username") or "").lower() == u_lower
+                                            ):
+                                                slip_item["agent_id"] = new_ag_id
+                                                slip_item["agent_username"] = new_ag_uname
+                                        for led_item in store.get("bet_ledger", []):
+                                            if isinstance(led_item, dict) and (
+                                                led_item.get("user_id") == uid or (led_item.get("username") or "").lower() == u_lower
+                                            ):
+                                                led_item["agent_id"] = new_ag_id
+                                                led_item["agent_username"] = new_ag_uname
+
+                                        if st.session_state.get("current_user") and st.session_state["current_user"].get("id") == uid:
+                                            st.session_state["current_user"] = store["users"][u_idx]
+
+                                        save_store(store)
+                                        st.success(f"@{uname} ၏ အချက်အလက် ပြင်ဆင်ပြီးပါပြီ။")
+                                        st.rerun()
+
+                        b1, b2, b3 = st.columns(3)
+                        t_lbl = "⛔ ပိတ်မည်" if ustatus == "active" else "✅ ပြန်ဖွင့်မည်"
+                        if b1.button(t_lbl, key=f"adm_tog_u_{uid}", use_container_width=True):
+                            store["users"][u_idx]["status"] = "suspended" if ustatus == "active" else "active"
+                            save_store(store)
+                            st.rerun()
+
+                        with b2.popover("🔑 Reset Pass"):
+                            new_upw = st.text_input("Password အသစ်", key=f"adm_npw_{uid}", type="password")
+                            if st.button("ပြောင်းမည်", key=f"adm_spw_{uid}"):
+                                if len(new_upw.strip()) >= 6:
+                                    s_v, h_v = hash_secret_pbkdf2(new_upw.strip())
+                                    store["users"][u_idx]["hash_algo"] = "pbkdf2_sha256"
+                                    store["users"][u_idx]["salt"] = s_v
+                                    store["users"][u_idx]["password_hash"] = h_v
+                                    save_store(store)
+                                    st.success("Password ပြောင်းပြီးပါပြီ။")
+                                else:
+                                    st.error("အနည်းဆုံး ၆ လုံး ထည့်ပါ။")
+
+                        if b3.button("🗑️ ဖျက်မည်", key=f"adm_del_u_{uid}", use_container_width=True):
+                            u_lower = uname.lower()
+                            store["users"] = [x for x in store.get("users", []) if isinstance(x, dict) and x.get("id") != uid]
+                            store["slips"] = [
+                                s for s in store.get("slips", [])
+                                if isinstance(s, dict) and s.get("user_id") != uid and (s.get("username") or "").lower() != u_lower
+                            ]
+                            store["bet_ledger"] = [
+                                b for b in store.get("bet_ledger", [])
+                                if isinstance(b, dict) and b.get("user_id") != uid and (b.get("username") or "").lower() != u_lower
+                            ]
+                            store["transactions"] = [
+                                t for t in store.get("transactions", [])
+                                if isinstance(t, dict) and t.get("user_id") != uid and (t.get("username") or "").lower() != u_lower
+                            ]
+                            if st.session_state.get("current_user") and st.session_state["current_user"].get("id") == uid:
+                                st.session_state["current_user"] = None
+                            save_store(store)
+                            st.rerun()
 
 elif current_agent:
     ag_top_c1, ag_top_c2 = st.columns([4, 1.2])
@@ -2355,32 +2587,40 @@ elif current_agent:
         st.subheader("🏦 Agent နှင့် Admin ကြား ငွေသွင်း / ငွေထုတ်")
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("💰 Agent လက်ကျန်", f"{agent_own_wallet['balance']:,.0f}")
-        m2.metric("📥 ငွေသွင်းပြီး", f"{agent_own_wallet['approved_deposit']:,.0f}")
+        m2.metric("📥 ငွေသွင်းရငွေ (+40%)", f"{agent_own_wallet['approved_deposit']:,.0f}")
         m3.metric("⏳ စောင့်ဆိုင်းဆဲ", f"{agent_own_wallet['pending_deposit']:,.0f}")
-        m4.metric("📤 ငွေထုတ်ပြီး", f"{agent_own_wallet['approved_withdraw']:,.0f}")
+        m4.metric("📤 ငွေထုတ်ပြီး (လက်ကျန်မှ)", f"{agent_own_wallet['approved_withdraw']:,.0f}")
 
-        st.info(f"📌 **{ADMIN_PAYMENT_ACCOUNTS_TEXT}**")
+        st.info(
+            f"📌 **{ADMIN_PAYMENT_ACCOUNTS_TEXT}**\n\n"
+            f"🎁 Admin ထံ ငွေသွင်းလျှင် **+40%** အပိုရရှိမည်ဖြစ်ပြီး၊ Admin ထံမှ ငွေထုတ်လျှင် **-40%** နုတ်ယူ၍ လွှဲပေးပါမည်။"
+        )
 
         ag_c1, ag_c2 = st.columns(2)
         with ag_c1:
             with st.container(border=True):
-                st.markdown(f"### 📥 Admin ထံ ငွေသွင်း (အနည်းဆုံး {MIN_DEPOSIT_MMK:,})")
+                st.markdown(f"### 📥 Admin ထံ ငွေသွင်း (+40% ပိုရမည်)")
+                ad_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay"], key="ad_m")
+                ad_amount = st.number_input("သွင်းမည့်ပမာဏ (ကျပ်)", min_value=MIN_DEPOSIT_MMK, step=1000, value=MIN_DEPOSIT_MMK, key="ad_a")
+                ad_bonus, ad_credited = calc_agent_deposit_credit(float(ad_amount))
+                st.success(f"🎁 တွက်ချက်မှု: သွင်းငွေ **{ad_amount:,.0f}** + 40% အပို (**{ad_bonus:,.0f}**) = **ရရှိမည့်ငွေ {ad_credited:,.0f} ကျပ်**")
                 with st.form("agent_deposit_form", clear_on_submit=True):
-                    ad_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay"], key="ad_m")
-                    ad_amount = st.number_input("ပမာဏ (ကျပ်)", min_value=MIN_DEPOSIT_MMK, step=1000, value=MIN_DEPOSIT_MMK, key="ad_a")
                     ad_name = st.text_input("ငွေလွှဲသူ အမည်", value=current_agent.get("full_name", ""))
                     ad_phone = st.text_input("ဖုန်းနံပါတ်", value=current_agent.get("phone", ""))
-                    ad_ref = st.text_input("Transaction ID")
+                    ad_ref = st.text_input("Transaction ID (နောက်ဆုံး ၆ လုံးသာ)", max_chars=6, placeholder="နောက်ဆုံး ၆ လုံးသာ ထည့်ပါ")
                     ad_note = st.text_input("မှတ်ချက်")
                     if st.form_submit_button("✅ ငွေသွင်းတင်မည်", use_container_width=True):
                         clean_ref = re.sub(r"\s+", "", ad_ref or "")
                         if float(ad_amount) < MIN_DEPOSIT_MMK:
                             st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
-                        elif not ad_name.strip() or len(clean_ref) < 4:
-                            st.error("အမည် နှင့် Transaction ID မှန်ကန်စွာ ထည့်ပါ။")
+                        elif not ad_name.strip():
+                            st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
+                        elif len(clean_ref) != 6:
+                            st.error("Transaction ID နောက်ဆုံး ၆ လုံး အတိအကျသာ ထည့်ပါ (၆ လုံးထက် ပိုလျှင်/လျော့လျှင် လက်မခံပါ)။")
                         elif ad_phone.strip() and not is_valid_mm_phone(ad_phone):
                             st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                         else:
+                            b_amt, c_amt = calc_agent_deposit_credit(float(ad_amount))
                             store.setdefault("agent_transactions", []).append({
                                 "tx_id": f"ADEP-{int(datetime.now().timestamp() * 1000)}",
                                 "agent_id": current_agent["id"],
@@ -2389,6 +2629,8 @@ elif current_agent:
                                 "tx_type": "DEPOSIT",
                                 "method": ad_method,
                                 "amount": float(ad_amount),
+                                "bonus_amount": b_amt,
+                                "credited_amount": c_amt,
                                 "account_name": ad_name.strip()[:60],
                                 "account_phone": ad_phone.strip()[:20],
                                 "ref_no": clean_ref[:40],
@@ -2403,10 +2645,12 @@ elif current_agent:
 
         with ag_c2:
             with st.container(border=True):
-                st.markdown(f"### 📤 Admin ထံမှ ငွေထုတ် (အနည်းဆုံး {MIN_WITHDRAW_MMK:,})")
+                st.markdown(f"### 📤 Admin ထံမှ ငွေထုတ် (-40% နုတ်မည်)")
+                aw_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay"], key="aw_m")
+                aw_amount = st.number_input("ထုတ်ယူမည့်ပမာဏ (ကျပ်)", min_value=MIN_WITHDRAW_MMK, step=1000, value=MIN_WITHDRAW_MMK, key="aw_a")
+                aw_deduct, aw_net_payout = calc_agent_withdraw_payout(float(aw_amount))
+                st.warning(f"💸 တွက်ချက်မှု: ထုတ်ငွေ **{aw_amount:,.0f}** - 40% နုတ် (**{aw_deduct:,.0f}**) = **လက်ခံရရှိမည့်ငွေ {aw_net_payout:,.0f} ကျပ်**")
                 with st.form("agent_withdraw_form", clear_on_submit=True):
-                    aw_method = st.selectbox("စနစ်", ["KBZPay (KPay)", "WavePay"], key="aw_m")
-                    aw_amount = st.number_input("ပမာဏ (ကျပ်)", min_value=MIN_WITHDRAW_MMK, step=1000, value=MIN_WITHDRAW_MMK, key="aw_a")
                     aw_name = st.text_input("လက်ခံမည့် အမည်", value=current_agent.get("full_name", ""))
                     aw_phone = st.text_input("လက်ခံမည့် ဖုန်းနံပါတ်", value=current_agent.get("phone", ""))
                     aw_note = st.text_input("မှတ်ချက်", key="aw_n")
@@ -2419,6 +2663,7 @@ elif current_agent:
                         elif not aw_name.strip() or not is_valid_mm_phone(aw_phone):
                             st.error("အမည် နှင့် ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်ပါ။")
                         else:
+                            d_amt, p_amt = calc_agent_withdraw_payout(float(aw_amount))
                             store.setdefault("agent_transactions", []).append({
                                 "tx_id": f"AWDR-{int(datetime.now().timestamp() * 1000)}",
                                 "agent_id": current_agent["id"],
@@ -2427,6 +2672,8 @@ elif current_agent:
                                 "tx_type": "WITHDRAW",
                                 "method": aw_method,
                                 "amount": float(aw_amount),
+                                "deduct_amount": d_amt,
+                                "net_payout": p_amt,
                                 "account_name": aw_name.strip()[:60],
                                 "account_phone": aw_phone.strip()[:20],
                                 "ref_no": "-",
@@ -2451,7 +2698,8 @@ elif current_agent:
             st.info("မှတ်တမ်း မရှိသေးပါ။")
         else:
             for tx in my_ag_txs:
-                t_type_lbl = "📥 ငွေသွင်း" if tx.get("tx_type") == "DEPOSIT" else "📤 ငွေထုတ်"
+                is_dep = (tx.get("tx_type") == "DEPOSIT")
+                t_type_lbl = "📥 ငွေသွင်း" if is_dep else "📤 ငွေထုတ်"
                 st_val = tx.get("status", "PENDING")
                 status_badge = {
                     "PENDING": "⏳ စစ်ဆေးဆဲ",
@@ -2459,9 +2707,23 @@ elif current_agent:
                     "REJECTED": "❌ ငြင်းပယ်ခံရ",
                 }.get(st_val, st_val)
                 created_str = datetime.fromisoformat(tx["created_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
+                amt_val = float(tx.get("amount", 0) or 0)
+                if is_dep:
+                    b_val, c_val = calc_agent_deposit_credit(amt_val)
+                    if tx.get("credited_amount") is not None:
+                        c_val = float(tx.get("credited_amount"))
+                        b_val = round(c_val - amt_val, 2)
+                    detail_txt = f"သွင်းငွေ **{amt_val:,.0f}** + 40% (**{b_val:,.0f}**) = **ရရှိငွေ {c_val:,.0f} ကျပ်**"
+                else:
+                    d_val, p_val = calc_agent_withdraw_payout(amt_val)
+                    if tx.get("net_payout") is not None:
+                        p_val = float(tx.get("net_payout"))
+                        d_val = round(amt_val - p_val, 2)
+                    detail_txt = f"ထုတ်ငွေ **{amt_val:,.0f}** - 40% (**{d_val:,.0f}**) = **လက်ခံရငွေ {p_val:,.0f} ကျပ်**"
                 with st.container(border=True):
                     c_t1, c_t2 = st.columns([3, 2])
-                    c_t1.markdown(f"**{t_type_lbl}** — `{tx.get('method')}` • **{tx.get('amount', 0):,.0f} ကျပ်**")
+                    c_t1.markdown(f"**{t_type_lbl}** — `{tx.get('method')}`")
+                    c_t1.markdown(detail_txt)
                     c_t2.markdown(f"<div style='text-align:right;'><strong>{status_badge}</strong></div>", unsafe_allow_html=True)
                     st.caption(f"{tx.get('account_name')} ({tx.get('account_phone')}) | Ref: `{tx.get('ref_no')}` | {created_str}")
 
@@ -2779,17 +3041,38 @@ else:
                                         u_item["agent_username"] = found_ag["username"]
                                         st.session_state.current_user = u_item
                                         break
+                                target_uid = current_user.get("id")
+                                target_uname = (current_user.get("username") or "").lower()
                                 for tx_item in store.get("transactions", []):
                                     if (
                                         isinstance(tx_item, dict)
-                                        and tx_item.get("status") == "PENDING"
                                         and (
-                                            tx_item.get("user_id") == current_user.get("id")
-                                            or (tx_item.get("username") or "").lower() == (current_user.get("username") or "").lower()
+                                            tx_item.get("user_id") == target_uid
+                                            or (tx_item.get("username") or "").lower() == target_uname
                                         )
                                     ):
                                         tx_item["agent_id"] = found_ag["id"]
                                         tx_item["agent_username"] = found_ag["username"]
+                                for slip_item in store.get("slips", []):
+                                    if (
+                                        isinstance(slip_item, dict)
+                                        and (
+                                            slip_item.get("user_id") == target_uid
+                                            or (slip_item.get("username") or "").lower() == target_uname
+                                        )
+                                    ):
+                                        slip_item["agent_id"] = found_ag["id"]
+                                        slip_item["agent_username"] = found_ag["username"]
+                                for led_item in store.get("bet_ledger", []):
+                                    if (
+                                        isinstance(led_item, dict)
+                                        and (
+                                            led_item.get("user_id") == target_uid
+                                            or (led_item.get("username") or "").lower() == target_uname
+                                        )
+                                    ):
+                                        led_item["agent_id"] = found_ag["id"]
+                                        led_item["agent_username"] = found_ag["username"]
                                 save_store(store)
                                 st.success(f"Agent (@{found_ag['username']}) နှင့် ချိတ်ဆက်ပြီးပါပြီ။")
                                 st.rerun()
@@ -2818,7 +3101,7 @@ else:
                         )
                         dep_sender_name = st.text_input("ငွေလွှဲသူ အမည်")
                         dep_sender_phone = st.text_input("ဖုန်းနံပါတ်", value=current_user.get("phone", ""))
-                        dep_ref = st.text_input("Transaction ID (နောက်ဆုံး ၆ လုံး)")
+                        dep_ref = st.text_input("Transaction ID (နောက်ဆုံး ၆ လုံးသာ)", max_chars=6, placeholder="နောက်ဆုံး ၆ လုံးသာ ထည့်ပါ")
                         dep_note = st.text_input("မှတ်ချက်")
                         if st.form_submit_button("✅ ငွေသွင်းမည်", use_container_width=True):
                             clean_ref = re.sub(r"\s+", "", dep_ref or "")
@@ -2826,8 +3109,10 @@ else:
                                 st.error("သင့် Agent ၏ ငွေသွင်း/ငွေထုတ် ဖုန်းနံပါတ် မသတ်မှတ်ရသေးပါ။")
                             elif float(dep_amount) < MIN_DEPOSIT_MMK:
                                 st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
-                            elif not dep_sender_name.strip() or len(clean_ref) < 4:
-                                st.error("အမည် နှင့် Transaction ID မှန်ကန်စွာ ထည့်ပါ။")
+                            elif not dep_sender_name.strip():
+                                st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
+                            elif len(clean_ref) != 6:
+                                st.error("Transaction ID နောက်ဆုံး ၆ လုံး အတိအကျသာ ထည့်ပါ (၆ လုံးထက် ပိုလျှင်/လျော့လျှင် လက်မခံပါ)။")
                             elif dep_sender_phone.strip() and not is_valid_mm_phone(dep_sender_phone):
                                 st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                             elif is_duplicate_deposit_ref(store, dep_method, clean_ref):
