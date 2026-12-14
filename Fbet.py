@@ -656,7 +656,10 @@ def get_agent_downline_summary(store: dict, agent: dict, matches_lookup: dict | 
 
     downline_users = [
         u for u in store.get("users", [])
-        if isinstance(u, dict) and (u.get("agent_id") == aid or u.get("agent_username") == auname)
+        if isinstance(u, dict) and (
+            (aid and u.get("agent_id") == aid)
+            or (auname and (u.get("agent_username") or "").strip().lower() == auname.strip().lower())
+        )
     ]
     downline_uids = {u.get("id") for u in downline_users if u.get("id")}
     downline_unames = {(u.get("username") or "").lower() for u in downline_users if u.get("username")}
@@ -1424,6 +1427,8 @@ with st.sidebar:
                         if blocked:
                             st.error(f"⛔ {wait_sec} စက္ကန့် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
                         else:
+                            store = load_store()
+                            st.session_state.store = store
                             user_obj, msg = authenticate_user(store, l_user, l_pass)
                             if user_obj:
                                 clear_failed_attempts("user_login")
@@ -1449,6 +1454,9 @@ with st.sidebar:
                         elif clean_ag_code and not chosen_ag:
                             st.error("Agent Code မှားယွင်းနေပါသည်။ မှန်ကန်စွာထည့်ပါ (သို့) မရှိပါက အလွတ်ထားပါ။")
                         else:
+                            store = load_store()
+                            st.session_state.store = store
+                            chosen_ag = find_agent_by_code(store, clean_ag_code) if clean_ag_code else None
                             ok, msg = register_user(store, r_user, r_pass, r_name, r_phone, agent_obj=chosen_ag)
                             if ok:
                                 st.success(msg)
@@ -1475,6 +1483,8 @@ with st.sidebar:
                     if blocked_ag:
                         st.error(f"⛔ {wait_ag} စက္ကန့် စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
                     else:
+                        store = load_store()
+                        st.session_state.store = store
                         ag_obj, ag_msg = authenticate_agent(store, ag_user, ag_pass)
                         if ag_obj:
                             clear_failed_attempts("agent_login")
@@ -1536,16 +1546,24 @@ with st.sidebar:
                 c_home = st.text_input("အိမ်ရှင်အသင်း")
                 c_away = st.text_input("ဧည့်သည်အသင်း")
                 c_date = st.date_input("ရက်စွဲ (MMT)", value=datetime.now(MMT_TZ).date())
-                c_time = st.time_input("အချိန် (MMT)", value=datetime.now(MMT_TZ).time().replace(microsecond=0))
+                t_c1, t_c2, t_c3 = st.columns([1, 1, 1.1])
+                c_hour = t_c1.selectbox("နာရီ", list(range(1, 13)), index=7)
+                c_min = t_c2.selectbox("မိနစ်", [f"{m:02d}" for m in range(0, 60, 5)], index=0)
+                c_ampm = t_c3.selectbox("AM/PM", ["PM", "AM"], index=0)
                 if st.form_submit_button("ပွဲထည့်မည်", use_container_width=True):
-                    if c_home.strip() and c_away.strip():
+                    if not c_home.strip() or not c_away.strip():
+                        st.error("အိမ်ရှင်နှင့် ဧည့်သည်အသင်း အမည်ထည့်ပါ။")
+                    else:
+                        hr_24 = int(c_hour) % 12
+                        if c_ampm == "PM":
+                            hr_24 += 12
                         mmt_dt = datetime(
                             year=c_date.year,
                             month=c_date.month,
                             day=c_date.day,
-                            hour=c_time.hour,
-                            minute=c_time.minute,
-                            second=c_time.second,
+                            hour=hr_24,
+                            minute=int(c_min),
+                            second=0,
                             tzinfo=MMT_TZ,
                         )
                         utc_iso = mmt_dt.astimezone(timezone.utc).isoformat()
@@ -1669,6 +1687,16 @@ if st.session_state.is_admin:
                                 h_score_val = 0
                                 a_score_val = 0
                                 if is_custom_match:
+                                    cur_ko_mmt = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).astimezone(MMT_TZ)
+                                    cur_h12 = cur_ko_mmt.hour % 12 or 12
+                                    cur_ampm = "PM" if cur_ko_mmt.hour >= 12 else "AM"
+                                    cur_min_idx = min(11, cur_ko_mmt.minute // 5)
+                                    st.caption("⏰ ပွဲစတင်ချိန် (MMT) ပြင်ရန်")
+                                    ed_d = st.date_input("ရက်စွဲ", value=cur_ko_mmt.date(), key=f"ed_d_{mid}")
+                                    et1, et2, et3 = st.columns([1, 1, 1.1])
+                                    ed_h = et1.selectbox("နာရီ", list(range(1, 13)), index=cur_h12 - 1, key=f"ed_h_{mid}")
+                                    ed_m = et2.selectbox("မိနစ်", [f"{x:02d}" for x in range(0, 60, 5)], index=cur_min_idx, key=f"ed_m_{mid}")
+                                    ed_ap = et3.selectbox("AM/PM", ["PM", "AM"], index=0 if cur_ampm == "PM" else 1, key=f"ed_ap_{mid}")
                                     r_chk = st.checkbox("ပွဲပြီးဆုံးပြီ (ရလဒ် အတည်ပြုမည်)", value=(score_pair is not None))
                                     sc1, sc2 = st.columns(2)
                                     h_score_val = sc1.number_input(f"{home} ဂိုး", min_value=0, step=1, value=score_pair[0] if score_pair else 0)
@@ -1686,6 +1714,12 @@ if st.session_state.is_admin:
                                             "note": note_val.strip(),
                                         }
                                         if is_custom_match:
+                                            new_hr24 = int(ed_h) % 12 + (12 if ed_ap == "PM" else 0)
+                                            new_ko_dt = datetime(ed_d.year, ed_d.month, ed_d.day, new_hr24, int(ed_m), 0, tzinfo=MMT_TZ)
+                                            new_ko_iso = new_ko_dt.astimezone(timezone.utc).isoformat()
+                                            for cm in store["custom_matches"]:
+                                                if str(cm.get("id")) == mid:
+                                                    cm["utcDate"] = new_ko_iso
                                             store.setdefault("results", {})
                                             if r_chk:
                                                 store["results"][mid] = {"home": int(h_score_val), "away": int(a_score_val)}
@@ -2018,6 +2052,12 @@ if st.session_state.is_admin:
                         st.rerun()
 
 elif current_agent:
+    ag_top_c1, ag_top_c2 = st.columns([4, 1.2])
+    ag_top_c1.caption("🔄 User ငွေသွင်း/ထုတ် နှင့် စလစ်အသစ်များ စစ်ဆေးရန် Refresh နှိပ်ပါ။")
+    if ag_top_c2.button("🔄 Refresh", key="agent_page_refresh", use_container_width=True):
+        st.session_state.store = load_store()
+        st.rerun()
+
     pending_my_user_tx = sum(
         1 for t in store.get("transactions", [])
         if isinstance(t, dict)
@@ -2421,45 +2461,44 @@ else:
                 if len(st.session_state.acc_cart) < 2:
                     st.warning("မောင်းလောင်းရန် အနည်းဆုံး ၂ ပွဲ ရွေးပါ။")
                 else:
-                    with st.form("submit_acc_slip_form"):
-                        acc_stake = st.number_input("ထည့်ငွေ (ကျပ်)", min_value=100, step=100, value=1000)
-                        est_net = round(float(acc_stake) * cart_full_win_mult * (1.0 - ACC_WIN_FEE_RATE), 2)
-                        st.caption(f"အပြည့်နိုင်လျှင်ရမည် ({acc_fee_pct}% ဖြတ်ပြီး): **{est_net:,.0f} ကျပ်**")
-                        col_a1, col_a2 = st.columns(2)
-                        if col_a1.form_submit_button("✅ မောင်းတင်မည်", use_container_width=True):
-                            fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
-                            closed_legs = [
-                                x for x in st.session_state.acc_cart
-                                if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))[0]
-                            ]
-                            if len(st.session_state.acc_cart) > MAX_ACC_LEGS:
-                                st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
-                            elif closed_legs:
-                                st.error("ကြေးပိတ်ပြီးသော ပွဲပါဝင်နေပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
-                            elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
-                                st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
-                            else:
-                                acc_slip = {
-                                    "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
-                                    "user_id": current_user["id"],
-                                    "username": current_user["username"],
-                                    "user_name": current_user.get("full_name") or current_user["username"],
-                                    "agent_id": current_user.get("agent_id"),
-                                    "agent_username": current_user.get("agent_username"),
-                                    "bet_mode": "ACCUMULATOR",
-                                    "legs": list(st.session_state.acc_cart),
-                                    "stake": float(acc_stake),
-                                    "picked_at": datetime.now(MMT_TZ).isoformat(),
-                                }
-                                store["slips"].append(acc_slip)
-                                record_slip_in_ledger(store, acc_slip)
-                                save_store(store)
-                                st.session_state.acc_cart = []
-                                st.success("မောင်းစလစ် တင်ပြီးပါပြီ။")
-                                st.rerun()
-                        if col_a2.form_submit_button("🗑️ ရှင်းမည်", use_container_width=True):
+                    acc_stake = st.number_input("ထည့်ငွေ (ကျပ်)", min_value=100, step=100, value=1000, key="acc_stake_live")
+                    est_net = round(float(acc_stake) * cart_full_win_mult * (1.0 - ACC_WIN_FEE_RATE), 2)
+                    st.info(f"💰 အပြည့်နိုင်လျှင်ရမည် ({acc_fee_pct}% ဖြတ်ပြီး): **{est_net:,.0f} ကျပ်**")
+                    col_a1, col_a2 = st.columns(2)
+                    if col_a1.button("✅ မောင်းတင်မည်", key="btn_submit_acc_live", use_container_width=True):
+                        fresh_wallet = get_user_wallet_summary(store, current_user, matches_lookup)
+                        closed_legs = [
+                            x for x in st.session_state.acc_cart
+                            if is_betting_closed(matches_lookup.get(str(x["match_id"])), str(x["match_id"]), store.get("results", {}))[0]
+                        ]
+                        if len(st.session_state.acc_cart) > MAX_ACC_LEGS:
+                            st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
+                        elif closed_legs:
+                            st.error("ကြေးပိတ်ပြီးသော ပွဲပါဝင်နေပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
+                        elif float(acc_stake) <= 0 or float(acc_stake) > fresh_wallet["balance"]:
+                            st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
+                        else:
+                            acc_slip = {
+                                "slip_id": f"ACC-{int(datetime.now().timestamp() * 1000)}",
+                                "user_id": current_user["id"],
+                                "username": current_user["username"],
+                                "user_name": current_user.get("full_name") or current_user["username"],
+                                "agent_id": current_user.get("agent_id"),
+                                "agent_username": current_user.get("agent_username"),
+                                "bet_mode": "ACCUMULATOR",
+                                "legs": list(st.session_state.acc_cart),
+                                "stake": float(acc_stake),
+                                "picked_at": datetime.now(MMT_TZ).isoformat(),
+                            }
+                            store["slips"].append(acc_slip)
+                            record_slip_in_ledger(store, acc_slip)
+                            save_store(store)
                             st.session_state.acc_cart = []
+                            st.success("မောင်းစလစ် တင်ပြီးပါပြီ။")
                             st.rerun()
+                    if col_a2.button("🗑️ ရှင်းမည်", key="btn_clear_acc_live", use_container_width=True):
+                        st.session_state.acc_cart = []
+                        st.rerun()
 
         col_f1, col_f2, col_f3 = st.columns([2, 1.5, 1])
         with col_f1:
@@ -2698,6 +2737,25 @@ else:
             u_agent = find_user_agent(store, current_user)
             u_agent_phone = (u_agent.get("phone") or "").strip() if u_agent else ""
 
+            if not u_agent:
+                with st.expander("🤝 Agent Code နောက်မှ ထည့်သွင်းရန် (လက်ရှိ Admin တိုက်ရိုက် User ဖြစ်သည်)"):
+                    with st.form("bind_agent_code_later_form", clear_on_submit=True):
+                        later_ag_code = st.text_input("Agent Code ထည့်ပါ", placeholder="ဥပမာ - AG00001")
+                        if st.form_submit_button("✅ Agent ချိတ်ဆက်မည်", use_container_width=True):
+                            found_ag = find_agent_by_code(store, later_ag_code)
+                            if not found_ag:
+                                st.error("Agent Code မှားယွင်းနေပါသည်။ မှန်ကန်စွာ ပြန်လည်ထည့်သွင်းပါ။")
+                            else:
+                                for u_item in store.get("users", []):
+                                    if isinstance(u_item, dict) and u_item.get("id") == current_user.get("id"):
+                                        u_item["agent_id"] = found_ag["id"]
+                                        u_item["agent_username"] = found_ag["username"]
+                                        st.session_state.current_user = u_item
+                                        break
+                                save_store(store)
+                                st.success(f"Agent (@{found_ag['username']}) နှင့် ချိတ်ဆက်ပြီးပါပြီ။")
+                                st.rerun()
+
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("💰 လက်ကျန်ငွေ", f"{user_wallet['balance']:,.0f}")
             m2.metric("📥 ငွေသွင်းပြီး", f"{user_wallet['approved_deposit']:,.0f}")
@@ -2737,14 +2795,21 @@ else:
                             elif is_duplicate_deposit_ref(store, dep_method, clean_ref):
                                 st.error("ဤ Transaction ID တင်ထားပြီးသား ဖြစ်ပါသည်။")
                             else:
-                                store.setdefault("transactions", []).append({
+                                latest_store = load_store()
+                                fresh_u = next(
+                                    (x for x in latest_store.get("users", []) if isinstance(x, dict) and x.get("id") == current_user.get("id")),
+                                    current_user,
+                                )
+                                fresh_ag = find_user_agent(latest_store, fresh_u) or u_agent
+                                fresh_ag_phone = (fresh_ag.get("phone") or "").strip() if fresh_ag else ""
+                                latest_store.setdefault("transactions", []).append({
                                     "tx_id": f"DEP-{int(datetime.now().timestamp() * 1000)}",
-                                    "user_id": current_user["id"],
-                                    "username": current_user["username"],
-                                    "user_name": current_user.get("full_name") or current_user["username"],
-                                    "agent_id": u_agent["id"] if u_agent else None,
-                                    "agent_username": u_agent["username"] if u_agent else None,
-                                    "agent_phone": u_agent_phone if u_agent else ADMIN_PAYMENT_ACCOUNTS_TEXT,
+                                    "user_id": fresh_u["id"],
+                                    "username": fresh_u["username"],
+                                    "user_name": fresh_u.get("full_name") or fresh_u["username"],
+                                    "agent_id": fresh_ag["id"] if fresh_ag else None,
+                                    "agent_username": fresh_ag["username"] if fresh_ag else None,
+                                    "agent_phone": fresh_ag_phone if fresh_ag else ADMIN_PAYMENT_ACCOUNTS_TEXT,
                                     "tx_type": "DEPOSIT",
                                     "method": dep_method,
                                     "amount": float(dep_amount),
@@ -2756,8 +2821,9 @@ else:
                                     "created_at": datetime.now(MMT_TZ).isoformat(),
                                     "updated_at": None,
                                 })
-                                save_store(store)
-                                dest_lbl = f"သင့် Agent (@{u_agent['username']})" if u_agent else "Admin"
+                                save_store(latest_store)
+                                st.session_state.store = latest_store
+                                dest_lbl = f"သင့် Agent (@{fresh_ag['username']})" if fresh_ag else "Admin"
                                 st.success(f"ငွေသွင်းစာရင်း တင်ပြီးပါပြီ ({dest_lbl} ထံ ပို့ပြီးပါပြီ)။")
                                 st.rerun()
 
@@ -2787,14 +2853,21 @@ else:
                             elif not wd_acc_name.strip() or not is_valid_mm_phone(wd_acc_phone):
                                 st.error("အမည် နှင့် ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်ပါ။")
                             else:
-                                store.setdefault("transactions", []).append({
+                                latest_store = load_store()
+                                fresh_u = next(
+                                    (x for x in latest_store.get("users", []) if isinstance(x, dict) and x.get("id") == current_user.get("id")),
+                                    current_user,
+                                )
+                                fresh_ag = find_user_agent(latest_store, fresh_u) or u_agent
+                                fresh_ag_phone = (fresh_ag.get("phone") or "").strip() if fresh_ag else ""
+                                latest_store.setdefault("transactions", []).append({
                                     "tx_id": f"WDR-{int(datetime.now().timestamp() * 1000)}",
-                                    "user_id": current_user["id"],
-                                    "username": current_user["username"],
-                                    "user_name": current_user.get("full_name") or current_user["username"],
-                                    "agent_id": u_agent["id"] if u_agent else None,
-                                    "agent_username": u_agent["username"] if u_agent else None,
-                                    "agent_phone": u_agent_phone if u_agent else ADMIN_PAYMENT_ACCOUNTS_TEXT,
+                                    "user_id": fresh_u["id"],
+                                    "username": fresh_u["username"],
+                                    "user_name": fresh_u.get("full_name") or fresh_u["username"],
+                                    "agent_id": fresh_ag["id"] if fresh_ag else None,
+                                    "agent_username": fresh_ag["username"] if fresh_ag else None,
+                                    "agent_phone": fresh_ag_phone if fresh_ag else ADMIN_PAYMENT_ACCOUNTS_TEXT,
                                     "tx_type": "WITHDRAW",
                                     "method": wd_method,
                                     "amount": float(wd_amount),
@@ -2806,8 +2879,9 @@ else:
                                     "created_at": datetime.now(MMT_TZ).isoformat(),
                                     "updated_at": None,
                                 })
-                                save_store(store)
-                                dest_lbl = f"သင့် Agent (@{u_agent['username']})" if u_agent else "Admin"
+                                save_store(latest_store)
+                                st.session_state.store = latest_store
+                                dest_lbl = f"သင့် Agent (@{fresh_ag['username']})" if fresh_ag else "Admin"
                                 st.success(f"ငွေထုတ်တောင်းဆိုမှု တင်ပြီးပါပြီ ({dest_lbl} ထံ ပို့ပြီးပါပြီ)။")
                                 st.rerun()
 
