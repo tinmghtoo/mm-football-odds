@@ -2636,7 +2636,7 @@ elif current_agent:
                 with st.form("agent_deposit_form", clear_on_submit=True):
                     ad_name = st.text_input("ငွေလွှဲသူ အမည်", value=current_agent.get("full_name", ""))
                     ad_phone = st.text_input("ဖုန်းနံပါတ်", value=current_agent.get("phone", ""))
-                    ad_ref = st.text_input("Transaction ID (နောက်ဆုံး ၆ လုံးသာ)", max_chars=6, placeholder="နောက်ဆုံး ၆ လုံးသာ ထည့်ပါ")
+                    ad_ref = st.text_input("Transaction ID (အပြည့်ထည့်ရမည်)", placeholder="Transaction ID အပြည့်အစုံ ထည့်ပါ")
                     ad_note = st.text_input("မှတ်ချက်")
                     if st.form_submit_button("✅ ငွေသွင်းတင်မည်", use_container_width=True):
                         clean_ref = re.sub(r"\s+", "", ad_ref or "")
@@ -2644,8 +2644,8 @@ elif current_agent:
                             st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
                         elif not ad_name.strip():
                             st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
-                        elif len(clean_ref) != 6:
-                            st.error("Transaction ID နောက်ဆုံး ၆ လုံး အတိအကျသာ ထည့်ပါ (၆ လုံးထက် ပိုလျှင်/လျော့လျှင် လက်မခံပါ)။")
+                        elif not clean_ref:
+                            st.error("Transaction ID အပြည့်အစုံ ထည့်ပါ။")
                         elif ad_phone.strip() and not is_valid_mm_phone(ad_phone):
                             st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                         else:
@@ -2662,7 +2662,7 @@ elif current_agent:
                                 "credited_amount": c_amt,
                                 "account_name": ad_name.strip()[:60],
                                 "account_phone": ad_phone.strip()[:20],
-                                "ref_no": clean_ref[:40],
+                                "ref_no": clean_ref,
                                 "note": ad_note.strip()[:120],
                                 "status": "PENDING",
                                 "created_at": datetime.now(MMT_TZ).isoformat(),
@@ -3130,7 +3130,7 @@ else:
                         )
                         dep_sender_name = st.text_input("ငွေလွှဲသူ အမည်")
                         dep_sender_phone = st.text_input("ဖုန်းနံပါတ်", value=current_user.get("phone", ""))
-                        dep_ref = st.text_input("Transaction ID (နောက်ဆုံး ၆ လုံးသာ)", max_chars=6, placeholder="နောက်ဆုံး ၆ လုံးသာ ထည့်ပါ")
+                        dep_ref = st.text_input("Transaction ID (အပြည့်ထည့်ရမည်)", placeholder="Transaction ID အပြည့်အစုံ ထည့်ပါ")
                         dep_note = st.text_input("မှတ်ချက်")
                         if st.form_submit_button("✅ ငွေသွင်းမည်", use_container_width=True):
                             clean_ref = re.sub(r"\s+", "", dep_ref or "")
@@ -3140,8 +3140,8 @@ else:
                                 st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
                             elif not dep_sender_name.strip():
                                 st.error("ငွေလွှဲသူ အမည် ထည့်ပါ။")
-                            elif len(clean_ref) != 6:
-                                st.error("Transaction ID နောက်ဆုံး ၆ လုံး အတိအကျသာ ထည့်ပါ (၆ လုံးထက် ပိုလျှင်/လျော့လျှင် လက်မခံပါ)။")
+                            elif not clean_ref:
+                                st.error("Transaction ID အပြည့်အစုံ ထည့်ပါ။")
                             elif dep_sender_phone.strip() and not is_valid_mm_phone(dep_sender_phone):
                                 st.error("ဖုန်းနံပါတ် မမှန်ကန်ပါ။")
                             elif is_duplicate_deposit_ref(store, dep_method, clean_ref):
@@ -3167,7 +3167,7 @@ else:
                                     "amount": float(dep_amount),
                                     "account_name": dep_sender_name.strip()[:60],
                                     "account_phone": dep_sender_phone.strip()[:20],
-                                    "ref_no": clean_ref[:40],
+                                    "ref_no": clean_ref,
                                     "note": dep_note.strip()[:120],
                                     "status": "PENDING",
                                     "created_at": datetime.now(MMT_TZ).isoformat(),
