@@ -124,8 +124,8 @@ SESSION_TIMEOUT_SEC = 7200
 BET_CUTOFF_MINUTES = 10
 MIN_DEPOSIT_MMK = 5000
 MIN_WITHDRAW_MMK = 10000
-USER_SLIP_HISTORY_LIMIT = 20
-ADMIN_SLIP_HISTORY_LIMIT = 100
+USER_SLIP_HISTORY_LIMIT = 200
+ADMIN_SLIP_HISTORY_LIMIT = 200
 MAX_ACC_LEGS = 12
 SINGLE_WIN_FEE_RATE = 0.05       # Single နိုင်လျှင် 5% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
 ACC_WIN_FEE_RATE = 0.15          # မောင်းနိုင်လျှင် 15% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
@@ -2561,11 +2561,11 @@ elif current_agent:
                             st.rerun()
 
     with ag_tab2:
-        st.subheader("📋 ကျွန်ုပ်၏ User များ တင်ထားသော စလစ်များ")
+        st.subheader(f"📋 ကျွန်ုပ်၏ User များ တင်ထားသော စလစ်များ (အများဆုံး {ADMIN_SLIP_HISTORY_LIMIT} စောင်)")
         my_u_ids_slip = {u.get("id") for u in agent_downline["users"] if u.get("id")}
         my_u_names_slip = {(u.get("username") or "").lower() for u in agent_downline["users"] if u.get("username")}
         ag_user_slips = [
-            s for s in get_all_ledger_slips(store)
+            s for s in store.get("slips", [])
             if isinstance(s, dict)
             and s.get("legs")
             and (
@@ -2629,6 +2629,24 @@ elif current_agent:
                             )
                         picked = datetime.fromisoformat(raw_s["picked_at"]).astimezone(MMT_TZ).strftime("%Y-%m-%d %I:%M %p")
                         st.caption(f"Slip ID: `{raw_s.get('slip_id', '-')}` • {picked}")
+
+                        if st.button("🗑️ ဖျက်မည်", key=f"ag_del_slip_{raw_s.get('slip_id', '')}_{raw_s['picked_at']}"):
+                            latest = load_store()
+                            record_slip_in_ledger(latest, raw_s)
+                            latest["slips"] = [
+                                x for x in latest.get("slips", [])
+                                if not (x.get("slip_id") == raw_s.get("slip_id") and x.get("picked_at") == raw_s["picked_at"])
+                            ]
+                            append_audit_log(
+                                latest,
+                                f"agent:{current_agent['username']}",
+                                "DELETE_USER_SLIP",
+                                str(raw_s.get("slip_id", "-")),
+                                f"user=@{raw_s.get('username')}",
+                            )
+                            save_store(latest)
+                            st.session_state.store = latest
+                            st.rerun()
 
     with ag_tab3:
         st.subheader("💳 သင့် User များ၏ ငွေသွင်း / ငွေထုတ်")
