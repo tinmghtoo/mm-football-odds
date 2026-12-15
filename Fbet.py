@@ -131,7 +131,216 @@ SINGLE_WIN_FEE_RATE = 0.05       # Single နိုင်လျှင် 5% ဖ�
 ACC_WIN_FEE_RATE = 0.15          # မောင်းနိုင်လျှင် 15% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
 AGENT_DEPOSIT_BONUS_RATE = 0.40  # Admin ထံ Agent ငွေသွင်းလျှင် 40% ပိုရမည်
 AGENT_WITHDRAW_DEDUCT_RATE = 0.40  # Admin ထံမှ Agent ငွေထုတ်လျှင် 40% နုတ်မည်
+ACTION_COOLDOWN_SEC = 2.0
+WEAK_SECRETS = {
+    "1234", "0000", "1111", "2222", "3333", "4444", "5555",
+    "6666", "7777", "8888", "9999", "12345", "123456", "1234567",
+    "12345678", "password", "admin", "admin123", "qwerty", "abc123",
+}
+ALLOWED_ACCOUNT_STATUSES = {"active", "suspended"}
+ALLOWED_TX_STATUSES = {"PENDING", "APPROVED", "REJECTED"}
+ALLOWED_TX_TYPES = {"DEPOSIT", "WITHDRAW"}
+ALLOWED_BET_MODES = {"SINGLE", "ACCUMULATOR"}
+ALLOWED_FAVORITES = {"HOME", "AWAY", "EVEN"}
 
+def load_store() -> dict:
+    try:
+        ws = get_worksheet()
+        rows = ws.get_all_values()
+        if len(rows) >= 2:
+            chunks = []
+            for r in rows[1:]:
+                if len(r) >= 3 and r[0] == "1":
+                    chunks.append((int(r[1] or 0), r[2]))
+            if chunks:
+                chunks.sort(key=lambda x: x[0])
+                raw_json = "".join(c[1] for c in chunks)
+                data = json.loads(raw_json)
+                loaded_slips = data.get("slips", [])
+                loaded_ledger = data.get("bet_ledger", [])
+                if not loaded_ledger and loaded_slips:
+                    loaded_ledger = [
+                        {
+                            "slip_id": s.get("slip_id"),
+                            "user_id": s.get("user_id"),
+                            "username": s.get("username"),
+                            "agent_id": s.get("agent_id"),
+                            "agent_username": s.get("agent_username"),
+                            "bet_mode": s.get("bet_mode", "SINGLE"),
+                            "legs": list(s.get("legs") or []),
+                            "stake": float(s.get("stake", 0) or 0),
+                            "picked_at": s.get("picked_at"),
+                        }
+                        for s in loaded_slips if isinstance(s, dict) and s.get("legs")
+                    ]
+                loaded = sanitize_store_schema({
+                    "odds": data.get("odds", {}),
+                    "results": data.get("results", {}),
+                    "custom_matches": data.get("custom_matches", []),
+                    "slips": loaded_slips,
+                    "bet_ledger": loaded_ledger,
+                    "users": data.get("users", []),
+                    "agents": data.get("agents", []),
+                    "transactions": data.get("transactions", []),
+                    "agent_transactions": data.get("agent_transactions", []),
+                    "audit_logs": data.get("audit_logs", []),
+                })
+                if data.get("pin_salt") and data.get("pin_hash"):
+                    loaded["pin_salt"] = data["pin_salt"]
+                    loaded["pin_hash"] = data["pin_hash"]
+                else:
+                    s_val, h_val = hash_secret_pbkdf2(str(data.get("pin") or "1234"))
+                    loaded["pin_salt"] = s_val
+                    loaded["pin_hash"] = h_val
+                st.session_state["store_read_only"] = False
+                return loaded
+    except Exception as e:
+        print(f"[ERROR] load_store failed: {type(e).__name__}: {e}")
+        st.session_state["store_read_only"] = True
+        st.error("Google Sheet မှ Data ဖတ်ရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။ (Read-Only Protection Active)")
+        if "store" in st.session_state and isinstance(st.session_state["store"], dict):
+            return st.session_state["store"]
+
+    # Sheet လုံးဝအသစ်ဖြစ်နေမှသာ default store ကို initialize လုပ်ရန်
+    default_copy = json.loads(json.dumps(DEFAULT_STORE))
+    if not st.session_state.get("store_read_only"):
+        save_store(default_copy)
+    return default_copy
+
+
+def save_store(store: dict) -> None:
+    if st.session_state.get("store_read_only"):
+        st.warning("⚠️ Data ဖတ်ယူမှု ခေတ္တပြတ်တောက်နေသဖြင့် အချက်အလက် ဆုံးရှုံးမှုမဖြစ်စေရန် သိမ်းဆည်းမှုကို ရပ်တန့်ထားပါသည်။")
+        return
+    try:
+        ws = get_worksheet()
+        clean_store = sanitize_store_schema(store)
+        raw_json = json.dumps(clean_store, ensure_ascii=False)
+        parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
+        rows = [["id", "chunk", "data"]]
+        for idx, part in enumerate(parts):
+            rows.append(["1", str(idx), part])
+        ws.clear()
+        ws.update(range_name="A1", values=rows)
+    except Exception as e:
+        print(f"[ERROR] save_store failed: {type(e).__name__}: {e}")
+        st.error("Google Sheet သို့ Data သိမ်းဆည်းရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
+
+def sanitize_store_schema(data: dict) -> dict:
+    if not isinstance(data, dict):
+        data = {}
+    clean = dict(data)
+    clean["odds"] = data.get("odds") if isinstance(data.get("odds"), dict) else {}
+    clean["results"] = data.get("results") if isinstance(data.get("results"), dict) else {}
+    clean["custom_matches"] = [x for x in (data.get("custom_matches") or []) if isinstance(x, dict)]
+    clean["slips"] = [
+        x for x in (data.get("slips") or [])
+        if isinstance(x, dict)
+        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
+        and is_strict_amount(x.get("stake", 0), min_val=0.0)
+        and isinstance(x.get("legs"), list)
+        and len(x.get("legs")) > 0
+    ]
+    clean["bet_ledger"] = [
+        x for x in (data.get("bet_ledger") or [])
+        if isinstance(x, dict)
+        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
+        and is_strict_amount(x.get("stake", 0), min_val=0.0)
+        and isinstance(x.get("legs"), list)
+        and len(x.get("legs")) > 0
+    ]
+    clean["users"] = [
+        {**u, "status": u.get("status") if u.get("status") in ALLOWED_ACCOUNT_STATUSES else "active"}
+        for u in (data.get("users") or [])
+        if isinstance(u, dict) and is_valid_username(u.get("username", ""))
+    ]
+    clean["agents"] = [
+        {**a, "status": a.get("status") if a.get("status") in ALLOWED_ACCOUNT_STATUSES else "active"}
+        for a in (data.get("agents") or [])
+        if isinstance(a, dict) and is_valid_username(a.get("username", ""))
+    ]
+    clean["transactions"] = [
+        {
+            **t,
+            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
+            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
+        }
+        for t in (data.get("transactions") or [])
+        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
+    ]
+    clean["agent_transactions"] = [
+        {
+            **t,
+            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
+            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
+        }
+        for t in (data.get("agent_transactions") or [])
+        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
+    ]
+    clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
+    return clean
+
+def is_strong_secret(secret_val: str, min_len: int = 8) -> tuple[bool, str]:
+    s = (secret_val or "").strip()
+    if len(s) < min_len:
+        return False, f"အနည်းဆုံး {min_len} လုံး ရှိရပါမည်။"
+    if s.lower() in WEAK_SECRETS or len(set(s)) == 1:
+        return False, "အလွယ်တကူ ခန့်မှန်းနိုင်သော စကားဝှက်/PIN ဖြစ်နေပါသည်။ ပိုမိုခိုင်မာသော တစ်ခုထည့်ပါ။"
+    return True, ""
+
+
+def build_auth_bucket(prefix: str, identifier: str = "") -> str:
+    clean_id = re.sub(r"[^a-z0-9_.-]", "", (identifier or "").strip().lower())[:32]
+    return f"{prefix}:{clean_id}" if clean_id else prefix
+
+def is_action_locked(lock_key: str, cooldown_sec: float = ACTION_COOLDOWN_SEC) -> tuple[bool, float]:
+    now = time.time()
+    locks = st.session_state.setdefault("action_locks", {})
+    last_ts = float(locks.get(lock_key, 0.0) or 0.0)
+    elapsed = now - last_ts
+    if elapsed < cooldown_sec:
+        return True, round(max(0.1, cooldown_sec - elapsed), 1)
+    locks[lock_key] = now
+    return False, 0.0
+
+
+def is_strict_amount(val: object, min_val: float = 100.0, max_val: float = 500_000_000.0) -> bool:
+    if isinstance(val, bool):
+        return False
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    if num != num or num in (float("inf"), float("-inf")):
+        return False
+    if num < min_val or num > max_val:
+        return False
+    # ကျပ်ငွေအတွက် decimal fraction များကို ငြင်းပယ်ရန် (ဥပမာ 100.5)
+    return abs(num - round(num)) < 1e-9
+
+
+def is_any_prior_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
+    clean_ref = re.sub(r"\s+", "", ref_no or "").lower()
+    if not clean_ref or clean_ref in ("-", "admin", "agent"):
+        return False
+    clean_method = (method or "").strip().lower()
+    for tx in store.get("transactions", []) or []:
+        if (
+            isinstance(tx, dict)
+            and tx.get("tx_type") == "DEPOSIT"
+            and (tx.get("method") or "").strip().lower() == clean_method
+            and re.sub(r"\s+", "", tx.get("ref_no") or "").lower() == clean_ref
+        ):
+            return True
+    for tx in store.get("agent_transactions", []) or []:
+        if (
+            isinstance(tx, dict)
+            and tx.get("tx_type") == "DEPOSIT"
+            and (tx.get("method") or "").strip().lower() == clean_method
+            and re.sub(r"\s+", "", tx.get("ref_no") or "").lower() == clean_ref
+        ):
+            return True
+    return False
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
 def hash_secret_pbkdf2(secret_val: str, salt: str | None = None) -> tuple[str, str]:
