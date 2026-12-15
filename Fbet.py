@@ -1852,7 +1852,7 @@ with st.sidebar:
                 else:
                     record_failed_attempt("admin_pin")
                     st.error("PIN မှားယွင်းနေပါသည်။")
-        else:
+       else:
             st.success("⚡ Admin Mode")
             if st.button("Admin ထွက်မည်", use_container_width=True):
                 st.session_state.is_admin = False
@@ -1860,12 +1860,6 @@ with st.sidebar:
 
             if st.button("🔄 Data ပြန်ဖတ်မည်", use_container_width=True):
                 st.session_state.store = load_store()
-                st.rerun()
-
-            key_val = st.text_input("API Token", value=st.session_state.api_key, type="password")
-            if st.button("API Key သိမ်းမည်", use_container_width=True):
-                st.session_state.api_key = key_val.strip()
-                fetch_api_matches.clear()
                 st.rerun()
 
             new_pin = st.text_input("Admin PIN အသစ်", placeholder="၆ လုံးအထက်", type="password")
