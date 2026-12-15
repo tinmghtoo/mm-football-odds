@@ -1852,7 +1852,7 @@ with st.sidebar:
                 else:
                     record_failed_attempt("admin_pin")
                     st.error("PIN မှားယွင်းနေပါသည်။")
-       else:
+        else:
             st.success("⚡ Admin Mode")
             if st.button("Admin ထွက်မည်", use_container_width=True):
                 st.session_state.is_admin = False
