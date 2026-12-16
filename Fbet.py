@@ -1430,6 +1430,8 @@ def load_store() -> dict:
                     "transactions": data.get("transactions", []),
                     "agent_transactions": data.get("agent_transactions", []),
                     "audit_logs": data.get("audit_logs", []),
+                    "archived_api_matches": data.get("archived_api_matches", {}),
+                    "archived_custom_matches": data.get("archived_custom_matches", {}),
                 })
                 if data.get("pin_salt") and data.get("pin_hash"):
                     loaded["pin_salt"] = data["pin_salt"]
@@ -1866,7 +1868,6 @@ current_user = st.session_state.current_user
 current_agent = st.session_state.current_agent
 
 # ---------- Load Matches Early ----------
-# ---------- Load Matches Early ----------
 if st.session_state.api_key:
     api_matches, api_err = fetch_api_matches(st.session_state.api_key)
     if not api_err and api_matches:
@@ -1880,7 +1881,7 @@ else:
 all_matches = store["custom_matches"] + matches_source
 
 # စလစ်နှင့် ရလဒ်စစ်ဆေးရာတွင် ရက်ကျော်သွားသော archived ပွဲများကိုပါ ပြန်သုံးနိုင်ရန်
-archived_list = [
+archived_api_list = [
     v for v in (store.get("archived_api_matches") or {}).values()
     if isinstance(v, dict) and v.get("id") is not None
 ]
