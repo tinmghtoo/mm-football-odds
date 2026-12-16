@@ -436,6 +436,11 @@ def sanitize_store_schema(data: dict) -> dict:
         for t in (data.get("agent_transactions") or [])
         if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
     ]
+    clean["admin_extra_phones"] = [
+    str(p).strip() for p in (data.get("admin_extra_phones") or [])
+    if str(p).strip()
+    ]
+    
     clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
     clean["archived_api_matches"] = (
         data.get("archived_api_matches")
@@ -448,6 +453,16 @@ def sanitize_store_schema(data: dict) -> dict:
         else {}
     )
     return clean
+def format_all_payment_phones(primary_text: str, extra_phones: list[str] | None) -> str:
+    """Combine primary payment account text with extra deposit/withdraw phone numbers."""
+    parts = []
+    if primary_text and str(primary_text).strip():
+        parts.append(str(primary_text).strip())
+    for p in (extra_phones or []):
+        clean_p = str(p).strip()
+        if clean_p and clean_p not in parts:
+            parts.append(clean_p)
+    return " | ".join(parts) if parts else "-"
 
 def is_strong_secret(secret_val: str, min_len: int = 8) -> tuple[bool, str]:
     s = (secret_val or "").strip()
@@ -774,6 +789,7 @@ DEFAULT_STORE = {
     "audit_logs": [],
     "archived_api_matches": {},
     "archived_custom_matches": {},
+    "admin_extra_phones": [],
 }
 
 
@@ -1030,11 +1046,15 @@ def find_user_agent(store: dict, user: dict) -> dict | None:
 def get_user_payment_phone_info(store: dict, user: dict) -> str:
     ag = find_user_agent(store, user)
     if ag:
-        if (ag.get("phone") or "").strip():
-            return f"Agent (@{ag.get('username')}) ငွေသွင်း/ထုတ် နံပါတ်: {ag.get('phone').strip()}"
+        ag_extras = ag.get("extra_phones") if isinstance(ag.get("extra_phones"), list) else []
+        all_ag_phones = format_all_payment_phones((ag.get("phone") or "").strip(), ag_extras)
+        if all_ag_phones != "-":
+            return f"Agent (@{ag.get('username')}) ငွေသွင်း/ထုတ် နံပါတ်များ: {all_ag_phones}"
         return "သက်ဆိုင်ရာ Agent ဖုန်းနံပါတ် မသတ်မှတ်ရသေးပါ"
-    return f"Admin ငွေသွင်း/ထုတ် နံပါတ်: {ADMIN_PAYMENT_ACCOUNTS_TEXT}"
 
+    adm_extras = store.get("admin_extra_phones") if isinstance(store.get("admin_extra_phones"), list) else []
+    all_adm_phones = format_all_payment_phones(ADMIN_PAYMENT_ACCOUNTS_TEXT, adm_extras)
+    return f"Admin ငွေသွင်း/ထုတ် နံပါတ်များ: {all_adm_phones}"
 
 def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> dict:
     uid = user.get("id")
@@ -1370,6 +1390,7 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
         "salt": salt,
         "password_hash": pw_hash,
         "created_at": datetime.now(MMT_TZ).isoformat(),
+        "extra_phones": [],
     }
     agents.append(new_agent)
     save_store(store)
@@ -2640,6 +2661,33 @@ if st.session_state.is_admin:
                         st.rerun()
                     else:
                         st.error(msg)
+        with st.expander("📞 Admin ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ စီမံရန်"):
+            adm_extras = store.setdefault("admin_extra_phones", [])
+            st.markdown(f"**လက်ရှိ အသုံးပြုနေသော နံပါတ်များ:** `{format_all_payment_phones(ADMIN_PAYMENT_ACCOUNTS_TEXT, adm_extras)}`")
+
+            with st.form("add_admin_extra_phone_form", clear_on_submit=True):
+                new_adm_phone = st.text_input("အပို ဖုန်းနံပါတ် / Payment အချက်အလက် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (KPay / WavePay)")
+                if st.form_submit_button("➕ အပိုနံပါတ် ထည့်မည်", use_container_width=True):
+                    clean_ap = (new_adm_phone or "").strip()
+                    if not clean_ap:
+                        st.error("ဖုန်းနံပါတ် သို့မဟုတ် အချက်အလက် ထည့်ပါ။")
+                    elif clean_ap in adm_extras:
+                        st.warning("ဤနံပါတ် ထည့်ပြီးသား ဖြစ်ပါသည်။")
+                    else:
+                        adm_extras.append(clean_ap)
+                        append_audit_log(store, "admin", "ADD_ADMIN_EXTRA_PHONE", clean_ap, "Added extra deposit/withdraw phone")
+                        save_store(store)
+                        st.success("Admin အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
+                        st.rerun()
+
+        if adm_extras:
+            for idx_p, p_item in enumerate(list(adm_extras)):
+                pc1, pc2 = st.columns([4, 1])
+                pc1.markdown(f"- `{p_item}`")
+                if pc2.button("🗑️", key=f"del_adm_ep_{idx_p}", use_container_width=True):
+                    adm_extras.pop(idx_p)
+                    save_store(store)
+                    st.rerun()         
 
         agents = store.get("agents", [])
         if not agents:
@@ -3284,6 +3332,46 @@ elif current_agent:
                             save_store(store)
                             st.success("Agent ငွေသွင်းတောင်းဆိုမှု တင်ပြီးပါပြီ။")
                             st.rerun()
+        ag_obj_in_store = next(
+            (a for a in store.get("agents", []) if isinstance(a, dict) and a.get("id") == current_agent.get("id")),
+            current_agent,
+        )
+        ag_extras = ag_obj_in_store.setdefault("extra_phones", [])
+        ag_all_phones_str = format_all_payment_phones((ag_obj_in_store.get("phone") or "").strip(), ag_extras)
+
+        st.info(
+            f"📌 **{ADMIN_PAYMENT_ACCOUNTS_TEXT}**\n\n"
+            f"📞 **သင့် User များသို့ ပြသမည့် ငွေသွင်း/ထုတ် နံပါတ်များ:** `{ag_all_phones_str}`\n\n"
+            f"🎁 Admin ထံ ငွေသွင်းလျှင် **+40%** အပိုရရှိမည်ဖြစ်ပြီး၊ Admin ထံမှ ငွေထုတ်လျှင် **-40%** နုတ်ယူ၍ လွှဲပေးပါမည်။"
+        )
+
+        with st.expander("📞 ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ ထည့်ရန် / စီမံရန်"):
+            with st.form("agent_add_extra_phone_form", clear_on_submit=True):
+                new_ag_p = st.text_input("အပို ဖုန်းနံပါတ် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (WavePay)")
+                if st.form_submit_button("➕ နံပါတ် ထည့်မည်", use_container_width=True):
+                    clean_agp = (new_ag_p or "").strip()
+                    if not clean_agp:
+                        st.error("ဖုန်းနံပါတ် ထည့်ပါ။")
+                    elif not is_valid_mm_phone(clean_agp):
+                        st.error("ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ (ဥပမာ - 09xxxxxxxxx)။")
+                    elif clean_agp in ag_extras or clean_agp == (ag_obj_in_store.get("phone") or "").strip():
+                        st.warning("ဤနံပါတ် ရှိပြီးသား ဖြစ်ပါသည်။")
+                    else:
+                        ag_extras.append(clean_agp)
+                        st.session_state.current_agent = ag_obj_in_store
+                        save_store(store)
+                        st.success("အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
+                        st.rerun()
+
+            if ag_extras:
+                for idx_ap, ap_item in enumerate(list(ag_extras)):
+                    ac1, ac2 = st.columns([4, 1])
+                    ac1.markdown(f"- `{ap_item}`")
+                    if ac2.button("🗑️", key=f"del_ag_ep_{current_agent['id']}_{idx_ap}", use_container_width=True):
+                        ag_extras.pop(idx_ap)
+                        st.session_state.current_agent = ag_obj_in_store
+                        save_store(store)
+                        st.rerun()
 
         with ag_c2:
             with st.container(border=True):
