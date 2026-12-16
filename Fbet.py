@@ -145,7 +145,35 @@ ALLOWED_FAVORITES = {"HOME", "AWAY", "EVEN"}
 FINISHED_MATCH_STATUSES = {"FINISHED", "FT", "AWARDED"}
 ARCHIVE_RETENTION_DAYS = 45
 
+def archive_custom_match_result(store: dict, match_obj: dict, home_score: int, away_score: int) -> None:
+    """Keep custom match details and final score in store so slips/results stay intact past date changes or match deletion."""
+    if not isinstance(match_obj, dict) or match_obj.get("id") is None:
+        return
+    mid = str(match_obj["id"])
+    h_val = int(home_score)
+    a_val = int(away_score)
 
+    store.setdefault("results", {})[mid] = {"home": h_val, "away": a_val}
+    archived_custom = store.setdefault("archived_custom_matches", {})
+    archived_custom[mid] = {
+        "id": mid,
+        "competition": {
+            "code": (match_obj.get("competition") or {}).get("code") or "OTHER",
+            "name": (match_obj.get("competition") or {}).get("name") or "Custom Match",
+        },
+        "utcDate": match_obj.get("utcDate"),
+        "status": "FINISHED",
+        "homeTeam": {
+            "name": (match_obj.get("homeTeam") or {}).get("name") or "Home",
+            "shortName": (match_obj.get("homeTeam") or {}).get("shortName") or (match_obj.get("homeTeam") or {}).get("name") or "Home",
+        },
+        "awayTeam": {
+            "name": (match_obj.get("awayTeam") or {}).get("name") or "Away",
+            "shortName": (match_obj.get("awayTeam") or {}).get("shortName") or (match_obj.get("awayTeam") or {}).get("name") or "Away",
+        },
+        "score": {"fullTime": {"home": h_val, "away": a_val}},
+    }
+    
 def archive_api_results_for_slips(store: dict, matches: list[dict]) -> bool:
     """Persist finished API match scores and compact match info in store for slip settlement."""
     if not isinstance(matches, list) or not matches:
@@ -412,6 +440,11 @@ def sanitize_store_schema(data: dict) -> dict:
     clean["archived_api_matches"] = (
         data.get("archived_api_matches")
         if isinstance(data.get("archived_api_matches"), dict)
+        else {}
+    )
+    clean["archived_custom_matches"] = (
+        data.get("archived_custom_matches")
+        if isinstance(data.get("archived_custom_matches"), dict)
         else {}
     )
     return clean
@@ -730,6 +763,7 @@ DEFAULT_STORE = {
     "agent_transactions": [],
     "audit_logs": [],
     "archived_api_matches": {},
+    "archived_custom_matches": {},
 }
 
 
@@ -1850,8 +1884,16 @@ archived_list = [
     v for v in (store.get("archived_api_matches") or {}).values()
     if isinstance(v, dict) and v.get("id") is not None
 ]
-matches_lookup = {str(m["id"]): m for m in (archived_list + all_matches)}
+archived_custom_list = [
+    v for v in (store.get("archived_custom_matches") or {}).values()
+    if isinstance(v, dict) and v.get("id") is not None
+]
 
+# စလစ်နှင့် ရလဒ်စစ်ဆေးရာတွင် API ရော Admin ပွဲဟောင်း/ဖျက်ပြီး ပွဲများ၏ ရလဒ်ပါ ပါဝင်စေရန်
+matches_lookup = {
+    str(m["id"]): m
+    for m in (archived_api_list + archived_custom_list + all_matches)
+}
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
     if not is_betting_closed(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))[0]
@@ -2221,9 +2263,10 @@ if st.session_state.is_admin:
                                                     cm["utcDate"] = new_ko_iso
                                             store.setdefault("results", {})
                                             if r_chk:
-                                                store["results"][mid] = {"home": int(h_score_val), "away": int(a_score_val)}
+                                                archive_custom_match_result(store, m, int(h_score_val), int(a_score_val))
                                             else:
                                                 store["results"].pop(mid, None)
+                                                store.get("archived_custom_matches", {}).pop(mid, None)
                                         save_store(store)
                                         st.rerun()
                     elif is_custom_match:
@@ -2236,16 +2279,16 @@ if st.session_state.is_admin:
                                 if st.form_submit_button("ရလဒ် သိမ်းမည်", use_container_width=True):
                                     store.setdefault("results", {})
                                     if r_chk:
-                                        store["results"][mid] = {"home": int(h_score_val), "away": int(a_score_val)}
+                                        archive_custom_match_result(store, m, int(h_score_val), int(a_score_val))
                                     else:
                                         store["results"].pop(mid, None)
+                                        store.get("archived_custom_matches", {}).pop(mid, None)
                                     save_store(store)
                                     st.rerun()
 
                     if is_custom_match and st.button("🗑️ ပွဲဖျက်မည်", key=f"del_{mid}"):
                         store["custom_matches"] = [x for x in store["custom_matches"] if str(x["id"]) != mid]
                         store["odds"].pop(mid, None)
-                        store.get("results", {}).pop(mid, None)
                         save_store(store)
                         st.rerun()
 
