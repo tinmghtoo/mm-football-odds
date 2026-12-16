@@ -145,65 +145,6 @@ ALLOWED_FAVORITES = {"HOME", "AWAY", "EVEN"}
 FINISHED_MATCH_STATUSES = {"FINISHED", "FT", "AWARDED"}
 ARCHIVE_RETENTION_DAYS = 45
 
-st.divider()
-st.subheader("🛡️ Security Audit Log")
-audit_entries = [x for x in store.get("audit_logs", []) if isinstance(x, dict)]
-
-if not audit_entries:
-    st.caption("Audit log မှတ်တမ်း မရှိသေးပါ။")
-else:
-    def _extract_dmy(entry: dict) -> tuple[str, str, str, str]:
-        d_val = str(entry.get("day") or "").zfill(2) if entry.get("day") else ""
-        m_val = str(entry.get("month") or "").zfill(2) if entry.get("month") else ""
-        y_val = str(entry.get("year") or "")
-        if not (d_val and m_val and y_val):
-            raw_at = entry.get("at") or ""
-            try:
-                dt_obj = datetime.fromisoformat(str(raw_at)).astimezone(MMT_TZ)
-                d_val = dt_obj.strftime("%d")
-                m_val = dt_obj.strftime("%m")
-                y_val = dt_obj.strftime("%Y")
-            except Exception:
-                d_val, m_val, y_val = "--", "--", "----"
-        return d_val, m_val, y_val, f"{d_val}/{m_val}/{y_val}"
-
-    enriched_logs = []
-    for item in reversed(audit_entries):
-        d_v, m_v, y_v, dmy_v = _extract_dmy(item)
-        enriched_logs.append((item, d_v, m_v, y_v, dmy_v))
-
-    available_dates = []
-    seen_dates = set()
-    for _, _, _, _, dmy_v in enriched_logs:
-        if dmy_v != "--/--/----" and dmy_v not in seen_dates:
-            seen_dates.add(dmy_v)
-            available_dates.append(dmy_v)
-
-    selected_log_date = st.selectbox(
-        "📅 နေ့ / လ / နှစ် ရွေးချယ်ရန်",
-        ["ALL"] + available_dates,
-        format_func=lambda x: "ရက်စွဲအားလုံး" if x == "ALL" else x,
-        key="audit_log_date_filter",
-    )
-
-    shown_logs = [
-        row for row in enriched_logs
-        if selected_log_date == "ALL" or row[4] == selected_log_date
-    ][:50]
-
-    if not shown_logs:
-        st.caption("ရွေးချယ်ထားသော ရက်စွဲအတွက် Audit log မရှိပါ။")
-    else:
-        for log_item, d_v, m_v, y_v, _ in shown_logs:
-            time_part = str(log_item.get("at", ""))[11:19]
-            st.caption(
-                f"`နေ့:{d_v} / လ:{m_v} / နှစ်:{y_v}` `{time_part}` • "
-                f"**{html.escape(str(log_item.get('actor', '')))}** "
-                f"→ `{html.escape(str(log_item.get('action', '')))}` • "
-                f"`{html.escape(str(log_item.get('target', '')))}` "
-                f"{html.escape(str(log_item.get('detail', '')))}"
-            )
-
 def archive_custom_match_result(store: dict, match_obj: dict, home_score: int, away_score: int) -> None:
     """Keep custom match details and final score in store so slips/results stay intact past date changes or match deletion."""
     if not isinstance(match_obj, dict) or match_obj.get("id") is None:
@@ -2911,17 +2852,63 @@ if st.session_state.is_admin:
                             st.rerun()
 
         st.divider()
-        st.subheader("🛡️ Security Audit Log (နောက်ဆုံး ၅၀)")
+        st.subheader("🛡️ Security Audit Log")
         audit_entries = [x for x in store.get("audit_logs", []) if isinstance(x, dict)]
+
         if not audit_entries:
             st.caption("Audit log မှတ်တမ်း မရှိသေးပါ။")
         else:
-            for log_item in reversed(audit_entries[-50:]):
-                st.caption(
-                    f"`{log_item.get('at', '')[:19]}` • **{html.escape(str(log_item.get('actor', '')))}** "
-                    f"→ `{html.escape(str(log_item.get('action', '')))}` • `{html.escape(str(log_item.get('target', '')))}` "
-                    f"{html.escape(str(log_item.get('detail', '')))}"
+            def _extract_dmy(entry: dict) -> tuple[str, str, str, str]:
+                d_val = str(entry.get("day") or "").zfill(2) if entry.get("day") else ""
+                m_val = str(entry.get("month") or "").zfill(2) if entry.get("month") else ""
+                y_val = str(entry.get("year") or "")
+                if not (d_val and m_val and y_val):
+                    raw_at = entry.get("at") or ""
+                    try:
+                        dt_obj = datetime.fromisoformat(str(raw_at)).astimezone(MMT_TZ)
+                        d_val = dt_obj.strftime("%d")
+                        m_val = dt_obj.strftime("%m")
+                        y_val = dt_obj.strftime("%Y")
+                    except Exception:
+                        d_val, m_val, y_val = "--", "--", "----"
+                return d_val, m_val, y_val, f"{d_val}/{m_val}/{y_val}"
+
+            enriched_logs = []
+            for item in reversed(audit_entries):
+                d_v, m_v, y_v, dmy_v = _extract_dmy(item)
+                enriched_logs.append((item, d_v, m_v, y_v, dmy_v))
+
+            available_dates = []
+            seen_dates = set()
+            for _, _, _, _, dmy_v in enriched_logs:
+                if dmy_v != "--/--/----" and dmy_v not in seen_dates:
+                    seen_dates.add(dmy_v)
+                    available_dates.append(dmy_v)
+
+            selected_log_date = st.selectbox(
+                "📅 နေ့ / လ / နှစ် ရွေးချယ်ရန်",
+                ["ALL"] + available_dates,
+                format_func=lambda x: "ရက်စွဲအားလုံး" if x == "ALL" else x,
+                key="audit_log_date_filter",
                 )
+
+            shown_logs = [
+                row for row in enriched_logs
+                if selected_log_date == "ALL" or row[4] == selected_log_date
+            ][:50]
+
+            if not shown_logs:
+                st.caption("ရွေးချယ်ထားသော ရက်စွဲအတွက် Audit log မရှိပါ။")
+            else:
+                for log_item, d_v, m_v, y_v, _ in shown_logs:
+                    time_part = str(log_item.get("at", ""))[11:19]
+                    st.caption(
+                        f"`နေ့:{d_v} / လ:{m_v} / နှစ်:{y_v}` `{time_part}` • "
+                        f"**{html.escape(str(log_item.get('actor', '')))}** "
+                        f"→ `{html.escape(str(log_item.get('action', '')))}` • "
+                        f"`{html.escape(str(log_item.get('target', '')))}` "
+                        f"{html.escape(str(log_item.get('detail', '')))}"
+                    )
 
 elif current_agent:
     ag_top_c1, ag_top_c2 = st.columns([4, 1.2])
