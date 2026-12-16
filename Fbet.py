@@ -132,6 +132,8 @@ ACC_WIN_FEE_RATE = 0.15          # မောင်းနိုင်လျှင
 AGENT_DEPOSIT_BONUS_RATE = 0.40  # Admin ထံ Agent ငွေသွင်းလျှင် 40% ပိုရမည်
 AGENT_WITHDRAW_DEDUCT_RATE = 0.40  # Admin ထံမှ Agent ငွေထုတ်လျှင် 40% နုတ်မည်
 ACTION_COOLDOWN_SEC = 2.0
+FINISHED_MATCH_STATUSES = {"FINISHED", "FT", "AWARDED"}
+ARCHIVE_RETENTION_DAYS = 45
 WEAK_SECRETS = {
     "1234", "0000", "1111", "2222", "3333", "4444", "5555",
     "6666", "7777", "8888", "9999", "12345", "123456", "1234567",
@@ -142,389 +144,7 @@ ALLOWED_TX_STATUSES = {"PENDING", "APPROVED", "REJECTED"}
 ALLOWED_TX_TYPES = {"DEPOSIT", "WITHDRAW"}
 ALLOWED_BET_MODES = {"SINGLE", "ACCUMULATOR"}
 ALLOWED_FAVORITES = {"HOME", "AWAY", "EVEN"}
-FINISHED_MATCH_STATUSES = {"FINISHED", "FT", "AWARDED"}
-ARCHIVE_RETENTION_DAYS = 45
 
-def archive_custom_match_result(store: dict, match_obj: dict, home_score: int, away_score: int) -> None:
-    """Keep custom match details and final score in store so slips/results stay intact past date changes or match deletion."""
-    if not isinstance(match_obj, dict) or match_obj.get("id") is None:
-        return
-    mid = str(match_obj["id"])
-    h_val = int(home_score)
-    a_val = int(away_score)
-
-    store.setdefault("results", {})[mid] = {"home": h_val, "away": a_val}
-    archived_custom = store.setdefault("archived_custom_matches", {})
-    archived_custom[mid] = {
-        "id": mid,
-        "competition": {
-            "code": (match_obj.get("competition") or {}).get("code") or "OTHER",
-            "name": (match_obj.get("competition") or {}).get("name") or "Custom Match",
-        },
-        "utcDate": match_obj.get("utcDate"),
-        "status": "FINISHED",
-        "homeTeam": {
-            "name": (match_obj.get("homeTeam") or {}).get("name") or "Home",
-            "shortName": (match_obj.get("homeTeam") or {}).get("shortName") or (match_obj.get("homeTeam") or {}).get("name") or "Home",
-        },
-        "awayTeam": {
-            "name": (match_obj.get("awayTeam") or {}).get("name") or "Away",
-            "shortName": (match_obj.get("awayTeam") or {}).get("shortName") or (match_obj.get("awayTeam") or {}).get("name") or "Away",
-        },
-        "score": {"fullTime": {"home": h_val, "away": a_val}},
-    }
-    
-def archive_api_results_for_slips(store: dict, matches: list[dict]) -> bool:
-    """Persist finished API match scores and compact match info in store for slip settlement."""
-    if not isinstance(matches, list) or not matches:
-        return False
-    if st.session_state.get("store_read_only"):
-        return False
-
-    results_map = store.setdefault("results", {})
-    archived = store.setdefault("archived_api_matches", {})
-    changed = False
-
-    for m in matches:
-        if not isinstance(m, dict) or m.get("id") is None:
-            continue
-        mid = str(m["id"])
-        status_val = str(m.get("status") or "").upper()
-        ft = (m.get("score") or {}).get("fullTime") or {}
-        h_score = ft.get("home")
-        a_score = ft.get("away")
-
-        if status_val in FINISHED_MATCH_STATUSES and h_score is not None and a_score is not None:
-            score_obj = {"home": int(h_score), "away": int(a_score)}
-            if results_map.get(mid) != score_obj:
-                results_map[mid] = score_obj
-                changed = True
-
-            compact_info = {
-                "id": mid,
-                "competition": {
-                    "code": (m.get("competition") or {}).get("code"),
-                    "name": (m.get("competition") or {}).get("name"),
-                },
-                "utcDate": m.get("utcDate"),
-                "status": status_val,
-                "homeTeam": {
-                    "name": (m.get("homeTeam") or {}).get("name"),
-                    "shortName": (m.get("homeTeam") or {}).get("shortName"),
-                },
-                "awayTeam": {
-                    "name": (m.get("awayTeam") or {}).get("name"),
-                    "shortName": (m.get("awayTeam") or {}).get("shortName"),
-                },
-                "score": {"fullTime": {"home": int(h_score), "away": int(a_score)}},
-            }
-            if archived.get(mid) != compact_info:
-                archived[mid] = compact_info
-                changed = True
-
-    # ရက်အလွန်ကြာသွားသော archive မှတ်တမ်းဟောင်းများကို ရှင်းလင်းရန်
-    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_RETENTION_DAYS)
-    stale_ids = []
-    for k, item in archived.items():
-        if not isinstance(item, dict):
-            stale_ids.append(k)
-            continue
-        utc_raw = item.get("utcDate")
-        if utc_raw:
-            try:
-                m_dt = datetime.fromisoformat(str(utc_raw).replace("Z", "+00:00"))
-                if m_dt < cutoff_dt:
-                    stale_ids.append(k)
-            except Exception:
-                pass
-
-    for k in stale_ids:
-        archived.pop(k, None)
-        changed = True
-
-    if changed:
-        save_store(store)
-    return changed
-
-def sync_api_matches_to_store(store: dict, matches: list[dict]) -> bool:
-    """API matches and finished scores are archived in Google Sheet store so they persist past date changes."""
-    if not isinstance(matches, list) or not matches:
-        return False
-    if st.session_state.get("store_read_only"):
-        return False
-
-    archive = store.setdefault("api_matches_archive", {})
-    results_map = store.setdefault("results", {})
-    changed = False
-
-    for m in matches:
-        if not isinstance(m, dict) or m.get("id") is None:
-            continue
-        mid = str(m["id"])
-        status_val = str(m.get("status") or "").upper()
-        ft = (m.get("score") or {}).get("fullTime") or {}
-        h_score = ft.get("home")
-        a_score = ft.get("away")
-
-        compact_match = {
-            "id": mid,
-            "competition": {
-                "code": (m.get("competition") or {}).get("code"),
-                "name": (m.get("competition") or {}).get("name"),
-            },
-            "utcDate": m.get("utcDate"),
-            "status": status_val,
-            "homeTeam": {
-                "name": (m.get("homeTeam") or {}).get("name"),
-                "shortName": (m.get("homeTeam") or {}).get("shortName"),
-            },
-            "awayTeam": {
-                "name": (m.get("awayTeam") or {}).get("name"),
-                "shortName": (m.get("awayTeam") or {}).get("shortName"),
-            },
-            "score": {"fullTime": {"home": h_score, "away": a_score}},
-        }
-
-        prev = archive.get(mid)
-        if prev != compact_match:
-            archive[mid] = compact_match
-            changed = True
-
-        # ပွဲပြီးသွားပြီး ဂိုးရလဒ်ပါလျှင် results map ထဲတွင်ပါ သိမ်းထားမည်
-        if status_val in FINISHED_STATUSES and h_score is not None and a_score is not None:
-            new_res = {"home": int(h_score), "away": int(a_score)}
-            if results_map.get(mid) != new_res:
-                results_map[mid] = new_res
-                changed = True
-
-    if changed:
-        save_store(store)
-    return changed
-
-
-def load_store() -> dict:
-    try:
-        ws = get_worksheet()
-        rows = ws.get_all_values()
-        if len(rows) >= 2:
-            chunks = []
-            for r in rows[1:]:
-                if len(r) >= 3 and r[0] == "1":
-                    chunks.append((int(r[1] or 0), r[2]))
-            if chunks:
-                chunks.sort(key=lambda x: x[0])
-                raw_json = "".join(c[1] for c in chunks)
-                data = json.loads(raw_json)
-                loaded_slips = data.get("slips", [])
-                loaded_ledger = data.get("bet_ledger", [])
-                if not loaded_ledger and loaded_slips:
-                    loaded_ledger = [
-                        {
-                            "slip_id": s.get("slip_id"),
-                            "user_id": s.get("user_id"),
-                            "username": s.get("username"),
-                            "agent_id": s.get("agent_id"),
-                            "agent_username": s.get("agent_username"),
-                            "bet_mode": s.get("bet_mode", "SINGLE"),
-                            "legs": list(s.get("legs") or []),
-                            "stake": float(s.get("stake", 0) or 0),
-                            "picked_at": s.get("picked_at"),
-                        }
-                        for s in loaded_slips if isinstance(s, dict) and s.get("legs")
-                    ]
-                loaded = sanitize_store_schema({
-                    "odds": data.get("odds", {}),
-                    "results": data.get("results", {}),
-                    "custom_matches": data.get("custom_matches", []),
-                    "slips": loaded_slips,
-                    "bet_ledger": loaded_ledger,
-                    "users": data.get("users", []),
-                    "agents": data.get("agents", []),
-                    "transactions": data.get("transactions", []),
-                    "agent_transactions": data.get("agent_transactions", []),
-                    "audit_logs": data.get("audit_logs", []),
-                })
-                if data.get("pin_salt") and data.get("pin_hash"):
-                    loaded["pin_salt"] = data["pin_salt"]
-                    loaded["pin_hash"] = data["pin_hash"]
-                else:
-                    s_val, h_val = hash_secret_pbkdf2(str(data.get("pin") or "1234"))
-                    loaded["pin_salt"] = s_val
-                    loaded["pin_hash"] = h_val
-                st.session_state["store_read_only"] = False
-                return loaded
-    except Exception as e:
-        print(f"[ERROR] load_store failed: {type(e).__name__}: {e}")
-        st.session_state["store_read_only"] = True
-        st.error("Google Sheet မှ Data ဖတ်ရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။ (Read-Only Protection Active)")
-        if "store" in st.session_state and isinstance(st.session_state["store"], dict):
-            return st.session_state["store"]
-
-    # Sheet လုံးဝအသစ်ဖြစ်နေမှသာ default store ကို initialize လုပ်ရန်
-    default_copy = json.loads(json.dumps(DEFAULT_STORE))
-    if not st.session_state.get("store_read_only"):
-        save_store(default_copy)
-    return default_copy
-
-
-def save_store(store: dict) -> None:
-    if st.session_state.get("store_read_only"):
-        st.warning("⚠️ Data ဖတ်ယူမှု ခေတ္တပြတ်တောက်နေသဖြင့် အချက်အလက် ဆုံးရှုံးမှုမဖြစ်စေရန် သိမ်းဆည်းမှုကို ရပ်တန့်ထားပါသည်။")
-        return
-    try:
-        ws = get_worksheet()
-        clean_store = sanitize_store_schema(store)
-        raw_json = json.dumps(clean_store, ensure_ascii=False)
-        parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
-        rows = [["id", "chunk", "data"]]
-        for idx, part in enumerate(parts):
-            rows.append(["1", str(idx), part])
-        ws.clear()
-        ws.update(range_name="A1", values=rows)
-    except Exception as e:
-        print(f"[ERROR] save_store failed: {type(e).__name__}: {e}")
-        st.error("Google Sheet သို့ Data သိမ်းဆည်းရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
-
-def sanitize_store_schema(data: dict) -> dict:
-    if not isinstance(data, dict):
-        data = {}
-    clean = dict(data)
-    clean["odds"] = data.get("odds") if isinstance(data.get("odds"), dict) else {}
-    clean["results"] = data.get("results") if isinstance(data.get("results"), dict) else {}
-    clean["custom_matches"] = [x for x in (data.get("custom_matches") or []) if isinstance(x, dict)]
-    clean["slips"] = [
-        x for x in (data.get("slips") or [])
-        if isinstance(x, dict)
-        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
-        and is_strict_amount(x.get("stake", 0), min_val=0.0)
-        and isinstance(x.get("legs"), list)
-        and len(x.get("legs")) > 0
-    ]
-    clean["bet_ledger"] = [
-        x for x in (data.get("bet_ledger") or [])
-        if isinstance(x, dict)
-        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
-        and is_strict_amount(x.get("stake", 0), min_val=0.0)
-        and isinstance(x.get("legs"), list)
-        and len(x.get("legs")) > 0
-    ]
-    clean["users"] = [
-        {**u, "status": u.get("status") if u.get("status") in ALLOWED_ACCOUNT_STATUSES else "active"}
-        for u in (data.get("users") or [])
-        if isinstance(u, dict) and is_valid_username(u.get("username", ""))
-    ]
-    clean["agents"] = [
-        {**a, "status": a.get("status") if a.get("status") in ALLOWED_ACCOUNT_STATUSES else "active"}
-        for a in (data.get("agents") or [])
-        if isinstance(a, dict) and is_valid_username(a.get("username", ""))
-    ]
-    clean["transactions"] = [
-        {
-            **t,
-            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
-            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
-        }
-        for t in (data.get("transactions") or [])
-        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
-    ]
-    clean["agent_transactions"] = [
-        {
-            **t,
-            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
-            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
-        }
-        for t in (data.get("agent_transactions") or [])
-        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
-    ]
-    clean["admin_extra_phones"] = [
-    str(p).strip() for p in (data.get("admin_extra_phones") or [])
-    if str(p).strip()
-    ]
-    
-    clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
-    clean["archived_api_matches"] = (
-        data.get("archived_api_matches")
-        if isinstance(data.get("archived_api_matches"), dict)
-        else {}
-    )
-    clean["archived_custom_matches"] = (
-        data.get("archived_custom_matches")
-        if isinstance(data.get("archived_custom_matches"), dict)
-        else {}
-    )
-    return clean
-def format_all_payment_phones(primary_text: str, extra_phones: list[str] | None) -> str:
-    """Combine primary payment account text with extra deposit/withdraw phone numbers."""
-    parts = []
-    if primary_text and str(primary_text).strip():
-        parts.append(str(primary_text).strip())
-    for p in (extra_phones or []):
-        clean_p = str(p).strip()
-        if clean_p and clean_p not in parts:
-            parts.append(clean_p)
-    return " | ".join(parts) if parts else "-"
-
-def is_strong_secret(secret_val: str, min_len: int = 8) -> tuple[bool, str]:
-    s = (secret_val or "").strip()
-    if len(s) < min_len:
-        return False, f"အနည်းဆုံး {min_len} လုံး ရှိရပါမည်။"
-    if s.lower() in WEAK_SECRETS or len(set(s)) == 1:
-        return False, "အလွယ်တကူ ခန့်မှန်းနိုင်သော စကားဝှက်/PIN ဖြစ်နေပါသည်။ ပိုမိုခိုင်မာသော တစ်ခုထည့်ပါ။"
-    return True, ""
-
-
-def build_auth_bucket(prefix: str, identifier: str = "") -> str:
-    clean_id = re.sub(r"[^a-z0-9_.-]", "", (identifier or "").strip().lower())[:32]
-    return f"{prefix}:{clean_id}" if clean_id else prefix
-
-def is_action_locked(lock_key: str, cooldown_sec: float = ACTION_COOLDOWN_SEC) -> tuple[bool, float]:
-    now = time.time()
-    locks = st.session_state.setdefault("action_locks", {})
-    last_ts = float(locks.get(lock_key, 0.0) or 0.0)
-    elapsed = now - last_ts
-    if elapsed < cooldown_sec:
-        return True, round(max(0.1, cooldown_sec - elapsed), 1)
-    locks[lock_key] = now
-    return False, 0.0
-
-
-def is_strict_amount(val: object, min_val: float = 100.0, max_val: float = 500_000_000.0) -> bool:
-    if isinstance(val, bool):
-        return False
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return False
-    if num != num or num in (float("inf"), float("-inf")):
-        return False
-    if num < min_val or num > max_val:
-        return False
-    # ကျပ်ငွေအတွက် decimal fraction များကို ငြင်းပယ်ရန် (ဥပမာ 100.5)
-    return abs(num - round(num)) < 1e-9
-
-
-def is_any_prior_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
-    clean_ref = re.sub(r"\s+", "", ref_no or "").lower()
-    if not clean_ref or clean_ref in ("-", "admin", "agent"):
-        return False
-    clean_method = (method or "").strip().lower()
-    for tx in store.get("transactions", []) or []:
-        if (
-            isinstance(tx, dict)
-            and tx.get("tx_type") == "DEPOSIT"
-            and (tx.get("method") or "").strip().lower() == clean_method
-            and re.sub(r"\s+", "", tx.get("ref_no") or "").lower() == clean_ref
-        ):
-            return True
-    for tx in store.get("agent_transactions", []) or []:
-        if (
-            isinstance(tx, dict)
-            and tx.get("tx_type") == "DEPOSIT"
-            and (tx.get("method") or "").strip().lower() == clean_method
-            and re.sub(r"\s+", "", tx.get("ref_no") or "").lower() == clean_ref
-        ):
-            return True
-    return False
 
 # ---------- Security: Hashing, Rate Limiting & Validation ----------
 def hash_secret_pbkdf2(secret_val: str, salt: str | None = None) -> tuple[str, str]:
@@ -583,32 +203,33 @@ def is_valid_mm_phone(phone: str) -> bool:
     return bool(re.match(r"^(09|\+?959)\d{7,9}$", clean))
 
 
-def verify_and_upgrade_admin_pin(store: dict, pin_input: str) -> bool:
-    if not isinstance(pin_input, str) or not pin_input:
+def is_strict_amount(val: object, min_val: float = 100.0, max_val: float = 500_000_000.0) -> bool:
+    if isinstance(val, bool):
         return False
-
-    pin_salt = store.get("pin_salt") or ""
-    pin_hash = store.get("pin_hash") or ""
-    if pin_salt and pin_hash:
-        return verify_secret_pbkdf2(pin_input, pin_salt, pin_hash)
-
-    legacy_pin = str(store.get("pin") or "1234")
-    if hmac.compare_digest(pin_input, legacy_pin):
-        new_salt, new_hash = hash_secret_pbkdf2(pin_input)
-        store["pin_salt"] = new_salt
-        store["pin_hash"] = new_hash
-        store.pop("pin", None)
-        save_store(store)
-        return True
-    return False
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    if num != num or num in (float("inf"), float("-inf")):
+        return False
+    if num < min_val or num > max_val:
+        return False
+    return abs(num - round(num)) < 1e-9
 
 
-def set_new_admin_pin(store: dict, new_pin: str) -> None:
-    new_salt, new_hash = hash_secret_pbkdf2(new_pin)
-    store["pin_salt"] = new_salt
-    store["pin_hash"] = new_hash
-    store.pop("pin", None)
-    save_store(store)
+def is_valid_tx_ref(ref_no: str, min_len: int = 6, max_len: int = 40) -> bool:
+    clean = re.sub(r"\s+", "", ref_no or "")
+    return bool(re.match(rf"^[A-Za-z0-9_-]{{{min_len},{max_len}}}$", clean))
+
+
+def is_valid_amount(val: object, min_val: float = 0.0, max_val: float = 1_000_000_000.0) -> bool:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    if num != num or num in (float("inf"), float("-inf")):
+        return False
+    return min_val <= num <= max_val
 
 
 def is_duplicate_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
@@ -626,20 +247,6 @@ def is_duplicate_deposit_ref(store: dict, method: str, ref_no: str) -> bool:
             return True
     return False
 
-def is_valid_tx_ref(ref_no: str, min_len: int = 6, max_len: int = 40) -> bool:
-    clean = re.sub(r"\s+", "", ref_no or "")
-    return bool(re.match(rf"^[A-Za-z0-9_-]{{{min_len},{max_len}}}$", clean))
-
-
-def is_valid_amount(val: object, min_val: float = 0.0, max_val: float = 1_000_000_000.0) -> bool:
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return False
-    if num != num or num in (float("inf"), float("-inf")):
-        return False
-    return min_val <= num <= max_val
-
 
 def sanitize_store_schema(data: dict) -> dict:
     if not isinstance(data, dict):
@@ -647,18 +254,77 @@ def sanitize_store_schema(data: dict) -> dict:
     clean = dict(data)
     clean["odds"] = data.get("odds") if isinstance(data.get("odds"), dict) else {}
     clean["results"] = data.get("results") if isinstance(data.get("results"), dict) else {}
+    clean["archived_api_matches"] = (
+        data.get("archived_api_matches")
+        if isinstance(data.get("archived_api_matches"), dict)
+        else {}
+    )
+    clean["archived_custom_matches"] = (
+        data.get("archived_custom_matches")
+        if isinstance(data.get("archived_custom_matches"), dict)
+        else {}
+    )
+    clean["admin_extra_phones"] = [
+        str(p).strip() for p in (data.get("admin_extra_phones") or [])
+        if str(p).strip()
+    ]
     clean["custom_matches"] = [x for x in (data.get("custom_matches") or []) if isinstance(x, dict)]
-    clean["slips"] = [x for x in (data.get("slips") or []) if isinstance(x, dict)]
-    clean["bet_ledger"] = [x for x in (data.get("bet_ledger") or []) if isinstance(x, dict)]
-    clean["users"] = [x for x in (data.get("users") or []) if isinstance(x, dict)]
-    clean["agents"] = [x for x in (data.get("agents") or []) if isinstance(x, dict)]
-    clean["transactions"] = [x for x in (data.get("transactions") or []) if isinstance(x, dict)]
-    clean["agent_transactions"] = [x for x in (data.get("agent_transactions") or []) if isinstance(x, dict)]
+    clean["slips"] = [
+        x for x in (data.get("slips") or [])
+        if isinstance(x, dict)
+        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
+        and is_strict_amount(x.get("stake", 0), min_val=0.0)
+        and isinstance(x.get("legs"), list)
+        and len(x.get("legs")) > 0
+    ]
+    clean["bet_ledger"] = [
+        x for x in (data.get("bet_ledger") or [])
+        if isinstance(x, dict)
+        and x.get("bet_mode", "SINGLE") in ALLOWED_BET_MODES
+        and is_strict_amount(x.get("stake", 0), min_val=0.0)
+        and isinstance(x.get("legs"), list)
+        and len(x.get("legs")) > 0
+    ]
+    clean["users"] = [
+        {**u, "status": u.get("status") if u.get("status") in ALLOWED_ACCOUNT_STATUSES else "active"}
+        for u in (data.get("users") or [])
+        if isinstance(u, dict) and is_valid_username(u.get("username", ""))
+    ]
+    clean_agents = []
+    for a in (data.get("agents") or []):
+        if isinstance(a, dict) and is_valid_username(a.get("username", "")):
+            extras = [str(p).strip() for p in (a.get("extra_phones") or []) if str(p).strip()]
+            clean_agents.append({
+                **a,
+                "extra_phones": extras,
+                "status": a.get("status") if a.get("status") in ALLOWED_ACCOUNT_STATUSES else "active",
+            })
+    clean["agents"] = clean_agents
+    clean["transactions"] = [
+        {
+            **t,
+            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
+            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
+        }
+        for t in (data.get("transactions") or [])
+        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
+    ]
+    clean["agent_transactions"] = [
+        {
+            **t,
+            "tx_type": t.get("tx_type") if t.get("tx_type") in ALLOWED_TX_TYPES else "DEPOSIT",
+            "status": t.get("status") if t.get("status") in ALLOWED_TX_STATUSES else "PENDING",
+        }
+        for t in (data.get("agent_transactions") or [])
+        if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
+    ]
     clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
     return clean
 
 
 def append_audit_log(store: dict, actor: str, action: str, target: str, detail: str = "") -> None:
+    if not isinstance(store, dict):
+        return
     logs = store.setdefault("audit_logs", [])
     if not isinstance(logs, list):
         logs = []
@@ -697,8 +363,7 @@ def reset_session_on_role_change(target_role: str) -> None:
         st.session_state.current_agent = None
 
 
-
-# ---------- Google Sheets Client ----------
+# ---------- Google Sheets Client & Store Helpers ----------
 @st.cache_resource
 def get_worksheet():
     scopes = [
@@ -770,6 +435,7 @@ _INIT_PIN_SALT, _INIT_PIN_HASH = hash_secret_pbkdf2("1234")
 DEFAULT_STORE = {
     "pin_salt": _INIT_PIN_SALT,
     "pin_hash": _INIT_PIN_HASH,
+    "admin_extra_phones": [],
     "odds": {
         "demo-1": {
             "favorite": "HOME",
@@ -779,6 +445,8 @@ DEFAULT_STORE = {
         }
     },
     "results": {},
+    "archived_api_matches": {},
+    "archived_custom_matches": {},
     "custom_matches": [],
     "slips": [],
     "bet_ledger": [],
@@ -787,10 +455,246 @@ DEFAULT_STORE = {
     "transactions": [],
     "agent_transactions": [],
     "audit_logs": [],
-    "archived_api_matches": {},
-    "archived_custom_matches": {},
-    "admin_extra_phones": [],
 }
+
+
+def load_store() -> dict:
+    try:
+        ws = get_worksheet()
+        rows = ws.get_all_values()
+        if len(rows) >= 2:
+            chunks = []
+            for r in rows[1:]:
+                if len(r) >= 3 and r[0] == "1":
+                    chunks.append((int(r[1] or 0), r[2]))
+            if chunks:
+                chunks.sort(key=lambda x: x[0])
+                raw_json = "".join(c[1] for c in chunks)
+                data = json.loads(raw_json)
+                loaded_slips = data.get("slips", [])
+                loaded_ledger = data.get("bet_ledger", [])
+                if not loaded_ledger and loaded_slips:
+                    loaded_ledger = [
+                        {
+                            "slip_id": s.get("slip_id"),
+                            "user_id": s.get("user_id"),
+                            "username": s.get("username"),
+                            "agent_id": s.get("agent_id"),
+                            "agent_username": s.get("agent_username"),
+                            "bet_mode": s.get("bet_mode", "SINGLE"),
+                            "legs": list(s.get("legs") or []),
+                            "stake": float(s.get("stake", 0) or 0),
+                            "picked_at": s.get("picked_at"),
+                        }
+                        for s in loaded_slips if isinstance(s, dict) and s.get("legs")
+                    ]
+                loaded = sanitize_store_schema({
+                    "odds": data.get("odds", {}),
+                    "results": data.get("results", {}),
+                    "archived_api_matches": data.get("archived_api_matches", {}),
+                    "archived_custom_matches": data.get("archived_custom_matches", {}),
+                    "admin_extra_phones": data.get("admin_extra_phones", []),
+                    "custom_matches": data.get("custom_matches", []),
+                    "slips": loaded_slips,
+                    "bet_ledger": loaded_ledger,
+                    "users": data.get("users", []),
+                    "agents": data.get("agents", []),
+                    "transactions": data.get("transactions", []),
+                    "agent_transactions": data.get("agent_transactions", []),
+                    "audit_logs": data.get("audit_logs", []),
+                })
+                if data.get("pin_salt") and data.get("pin_hash"):
+                    loaded["pin_salt"] = data["pin_salt"]
+                    loaded["pin_hash"] = data["pin_hash"]
+                else:
+                    s_val, h_val = hash_secret_pbkdf2(str(data.get("pin") or "1234"))
+                    loaded["pin_salt"] = s_val
+                    loaded["pin_hash"] = h_val
+                st.session_state["store_read_only"] = False
+                return loaded
+    except Exception as e:
+        print(f"[ERROR] load_store failed: {type(e).__name__}: {e}")
+        st.session_state["store_read_only"] = True
+        st.error("Google Sheet မှ Data ဖတ်ရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။ (Read-Only Protection Active)")
+        if "store" in st.session_state and isinstance(st.session_state["store"], dict):
+            return st.session_state["store"]
+
+    default_copy = json.loads(json.dumps(DEFAULT_STORE))
+    if not st.session_state.get("store_read_only"):
+        save_store(default_copy)
+    return default_copy
+
+
+def save_store(store: dict) -> None:
+    if st.session_state.get("store_read_only"):
+        st.warning("⚠️ Data ဖတ်ယူမှု ခေတ္တပြတ်တောက်နေသဖြင့် အချက်အလက် ဆုံးရှုံးမှုမဖြစ်စေရန် သိမ်းဆည်းမှုကို ရပ်တန့်ထားပါသည်။")
+        return
+    try:
+        ws = get_worksheet()
+        clean_store = sanitize_store_schema(store)
+        raw_json = json.dumps(clean_store, ensure_ascii=False)
+        parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
+        rows = [["id", "chunk", "data"]]
+        for idx, part in enumerate(parts):
+            rows.append(["1", str(idx), part])
+        ws.clear()
+        ws.update(range_name="A1", values=rows)
+    except Exception as e:
+        print(f"[ERROR] save_store failed: {type(e).__name__}: {e}")
+        st.error("Google Sheet သို့ Data သိမ်းဆည်းရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
+
+
+def verify_and_upgrade_admin_pin(store: dict, pin_input: str) -> bool:
+    if not isinstance(pin_input, str) or not pin_input:
+        return False
+
+    pin_salt = store.get("pin_salt") or ""
+    pin_hash = store.get("pin_hash") or ""
+    if pin_salt and pin_hash:
+        return verify_secret_pbkdf2(pin_input, pin_salt, pin_hash)
+
+    legacy_pin = str(store.get("pin") or "1234")
+    if hmac.compare_digest(pin_input, legacy_pin):
+        new_salt, new_hash = hash_secret_pbkdf2(pin_input)
+        store["pin_salt"] = new_salt
+        store["pin_hash"] = new_hash
+        store.pop("pin", None)
+        save_store(store)
+        return True
+    return False
+
+
+def set_new_admin_pin(store: dict, new_pin: str) -> None:
+    new_salt, new_hash = hash_secret_pbkdf2(new_pin)
+    store["pin_salt"] = new_salt
+    store["pin_hash"] = new_hash
+    store.pop("pin", None)
+    save_store(store)
+
+
+# ---------- Payment Phones Formatting Helpers ----------
+def format_all_payment_phones(primary_text: str, extra_phones: list[str] | None) -> str:
+    parts = []
+    if primary_text and str(primary_text).strip():
+        parts.append(str(primary_text).strip())
+    for p in (extra_phones or []):
+        clean_p = str(p).strip()
+        if clean_p and clean_p not in parts:
+            parts.append(clean_p)
+    return " | ".join(parts) if parts else "-"
+
+
+def get_admin_payment_phones_display(store: dict) -> str:
+    adm_extras = store.get("admin_extra_phones") if isinstance(store.get("admin_extra_phones"), list) else []
+    return format_all_payment_phones(ADMIN_PAYMENT_ACCOUNTS_TEXT, adm_extras)
+
+
+def get_agent_payment_phones_display(agent: dict | None) -> str:
+    if not isinstance(agent, dict):
+        return "-"
+    ag_extras = agent.get("extra_phones") if isinstance(agent.get("extra_phones"), list) else []
+    return format_all_payment_phones((agent.get("phone") or "").strip(), ag_extras)
+
+
+# ---------- Match Result Archiving Helpers ----------
+def archive_api_results_for_slips(store: dict, matches: list[dict]) -> bool:
+    if not isinstance(matches, list) or not matches:
+        return False
+    if st.session_state.get("store_read_only"):
+        return False
+
+    results_map = store.setdefault("results", {})
+    archived = store.setdefault("archived_api_matches", {})
+    changed = False
+
+    for m in matches:
+        if not isinstance(m, dict) or m.get("id") is None:
+            continue
+        mid = str(m["id"])
+        status_val = str(m.get("status") or "").upper()
+        ft = (m.get("score") or {}).get("fullTime") or {}
+        h_score = ft.get("home")
+        a_score = ft.get("away")
+
+        if status_val in FINISHED_MATCH_STATUSES and h_score is not None and a_score is not None:
+            score_obj = {"home": int(h_score), "away": int(a_score)}
+            if results_map.get(mid) != score_obj:
+                results_map[mid] = score_obj
+                changed = True
+
+            compact_info = {
+                "id": mid,
+                "competition": {
+                    "code": (m.get("competition") or {}).get("code"),
+                    "name": (m.get("competition") or {}).get("name"),
+                },
+                "utcDate": m.get("utcDate"),
+                "status": status_val,
+                "homeTeam": {
+                    "name": (m.get("homeTeam") or {}).get("name"),
+                    "shortName": (m.get("homeTeam") or {}).get("shortName"),
+                },
+                "awayTeam": {
+                    "name": (m.get("awayTeam") or {}).get("name"),
+                    "shortName": (m.get("awayTeam") or {}).get("shortName"),
+                },
+                "score": {"fullTime": {"home": int(h_score), "away": int(a_score)}},
+            }
+            if archived.get(mid) != compact_info:
+                archived[mid] = compact_info
+                changed = True
+
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_RETENTION_DAYS)
+    stale_ids = []
+    for k, item in archived.items():
+        if not isinstance(item, dict):
+            stale_ids.append(k)
+            continue
+        utc_raw = item.get("utcDate")
+        if utc_raw:
+            try:
+                m_dt = datetime.fromisoformat(str(utc_raw).replace("Z", "+00:00"))
+                if m_dt < cutoff_dt:
+                    stale_ids.append(k)
+            except Exception:
+                pass
+
+    for k in stale_ids:
+        archived.pop(k, None)
+        changed = True
+
+    if changed:
+        save_store(store)
+    return changed
+
+
+def archive_custom_match_result(store: dict, match_obj: dict, home_score: int, away_score: int) -> None:
+    if not isinstance(match_obj, dict) or match_obj.get("id") is None:
+        return
+    mid = str(match_obj["id"])
+    h_val = int(home_score)
+    a_val = int(away_score)
+
+    store.setdefault("results", {})[mid] = {"home": h_val, "away": a_val}
+    archived_custom = store.setdefault("archived_custom_matches", {})
+    archived_custom[mid] = {
+        "id": mid,
+        "competition": {
+            "code": (match_obj.get("competition") or {}).get("code") or "OTHER",
+            "name": (match_obj.get("competition") or {}).get("name") or "Custom Match",
+        },
+        "utcDate": match_obj.get("utcDate"),
+        "status": "FINISHED",
+        "homeTeam": {
+            "name": (match_obj.get("homeTeam") or {}).get("name") or "Home",
+            "shortName": (match_obj.get("homeTeam") or {}).get("shortName") or (match_obj.get("homeTeam") or {}).get("name") or "Home",
+        },
+        "awayTeam": {
+            "name": (match_obj.get("awayTeam") or {}).get("name") or "Away",
+            "shortName": (match_obj.get("awayTeam") or {}).get("shortName") or (match_obj.get("awayTeam") or {}).get("name") or "Away",
+        },
+        "score": {"fullTime": {"home": h_val, "away": a_val}},
+    }
 
 
 # ---------- Myanmar Handicap & Over/Under Settlement Engine ----------
@@ -1033,6 +937,8 @@ def get_all_ledger_slips(store: dict) -> list[dict]:
 
 
 def find_user_agent(store: dict, user: dict) -> dict | None:
+    if not isinstance(user, dict):
+        return None
     aid = user.get("agent_id")
     auname = (user.get("agent_username") or "").strip().lower()
     for a in store.get("agents", []) or []:
@@ -1046,15 +952,13 @@ def find_user_agent(store: dict, user: dict) -> dict | None:
 def get_user_payment_phone_info(store: dict, user: dict) -> str:
     ag = find_user_agent(store, user)
     if ag:
-        ag_extras = ag.get("extra_phones") if isinstance(ag.get("extra_phones"), list) else []
-        all_ag_phones = format_all_payment_phones((ag.get("phone") or "").strip(), ag_extras)
+        all_ag_phones = get_agent_payment_phones_display(ag)
         if all_ag_phones != "-":
             return f"Agent (@{ag.get('username')}) ငွေသွင်း/ထုတ် နံပါတ်များ: {all_ag_phones}"
         return "သက်ဆိုင်ရာ Agent ဖုန်းနံပါတ် မသတ်မှတ်ရသေးပါ"
-
-    adm_extras = store.get("admin_extra_phones") if isinstance(store.get("admin_extra_phones"), list) else []
-    all_adm_phones = format_all_payment_phones(ADMIN_PAYMENT_ACCOUNTS_TEXT, adm_extras)
+    all_adm_phones = get_admin_payment_phones_display(store)
     return f"Admin ငွေသွင်း/ထုတ် နံပါတ်များ: {all_adm_phones}"
+
 
 def get_user_wallet_summary(store: dict, user: dict, matches_lookup: dict) -> dict:
     uid = user.get("id")
@@ -1385,12 +1289,12 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
         "username": clean_user,
         "full_name": (full_name or "").strip()[:50] or clean_user,
         "phone": clean_phone,
+        "extra_phones": [],
         "status": "active",
         "hash_algo": "pbkdf2_sha256",
         "salt": salt,
         "password_hash": pw_hash,
         "created_at": datetime.now(MMT_TZ).isoformat(),
-        "extra_phones": [],
     }
     agents.append(new_agent)
     save_store(store)
@@ -1419,84 +1323,7 @@ def authenticate_agent(store: dict, username: str, password: str) -> tuple[dict 
     return None, "Username သို့မဟုတ် Password မှားယွင်းနေပါသည်။"
 
 
-# ---------- Google Sheets Store Helpers ----------
-def load_store() -> dict:
-    try:
-        ws = get_worksheet()
-        rows = ws.get_all_values()
-        if len(rows) >= 2:
-            chunks = []
-            for r in rows[1:]:
-                if len(r) >= 3 and r[0] == "1":
-                    chunks.append((int(r[1] or 0), r[2]))
-            if chunks:
-                chunks.sort(key=lambda x: x[0])
-                raw_json = "".join(c[1] for c in chunks)
-                data = json.loads(raw_json)
-                loaded_slips = data.get("slips", [])
-                loaded_ledger = data.get("bet_ledger", [])
-                if not loaded_ledger and loaded_slips:
-                    loaded_ledger = [
-                        {
-                            "slip_id": s.get("slip_id"),
-                            "user_id": s.get("user_id"),
-                            "username": s.get("username"),
-                            "agent_id": s.get("agent_id"),
-                            "agent_username": s.get("agent_username"),
-                            "bet_mode": s.get("bet_mode", "SINGLE"),
-                            "legs": list(s.get("legs") or []),
-                            "stake": float(s.get("stake", 0) or 0),
-                            "picked_at": s.get("picked_at"),
-                        }
-                        for s in loaded_slips if isinstance(s, dict) and s.get("legs")
-                    ]
-                loaded = sanitize_store_schema({
-                    "odds": data.get("odds", {}),
-                    "results": data.get("results", {}),
-                    "custom_matches": data.get("custom_matches", []),
-                    "slips": loaded_slips,
-                    "bet_ledger": loaded_ledger,
-                    "users": data.get("users", []),
-                    "agents": data.get("agents", []),
-                    "transactions": data.get("transactions", []),
-                    "agent_transactions": data.get("agent_transactions", []),
-                    "audit_logs": data.get("audit_logs", []),
-                    "archived_api_matches": data.get("archived_api_matches", {}),
-                    "archived_custom_matches": data.get("archived_custom_matches", {}),
-                })
-                if data.get("pin_salt") and data.get("pin_hash"):
-                    loaded["pin_salt"] = data["pin_salt"]
-                    loaded["pin_hash"] = data["pin_hash"]
-                else:
-                    s_val, h_val = hash_secret_pbkdf2(str(data.get("pin") or "1234"))
-                    loaded["pin_salt"] = s_val
-                    loaded["pin_hash"] = h_val
-                return loaded
-    except Exception as e:
-        print(f"[ERROR] load_store failed: {type(e).__name__}: {e}")
-        st.error("Google Sheet မှ Data ဖတ်ရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
-
-    default_copy = json.loads(json.dumps(DEFAULT_STORE))
-    save_store(default_copy)
-    return default_copy
-
-
-def save_store(store: dict) -> None:
-    try:
-        ws = get_worksheet()
-        clean_store = sanitize_store_schema(store)
-        raw_json = json.dumps(clean_store, ensure_ascii=False)
-        parts = [raw_json[i:i + SHEET_CHUNK_SIZE] for i in range(0, len(raw_json), SHEET_CHUNK_SIZE)] or ["{}"]
-        rows = [["id", "chunk", "data"]]
-        for idx, part in enumerate(parts):
-            rows.append(["1", str(idx), part])
-        ws.clear()
-        ws.update(range_name="A1", values=rows)
-    except Exception as e:
-        print(f"[ERROR] save_store failed: {type(e).__name__}: {e}")
-        st.error("Google Sheet သို့ Data သိမ်းဆည်းရာတွင် ခေတ္တအခက်အခဲ ရှိနေပါသည်။")
-
-
+# ---------- Football API & Formatting Helpers ----------
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_api_matches(api_key: str) -> tuple[list[dict], str | None]:
     date_from = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -1841,6 +1668,9 @@ store.setdefault("transactions", [])
 store.setdefault("agent_transactions", [])
 store.setdefault("bet_ledger", [])
 store.setdefault("agents", [])
+store.setdefault("archived_api_matches", {})
+store.setdefault("archived_custom_matches", {})
+store.setdefault("admin_extra_phones", [])
 
 qp = st.query_params
 try:
@@ -1908,10 +1738,7 @@ else:
     api_err = None
     matches_source = DEMO_MATCHES
 
-# ပင်မ ပွဲစဉ်စာရင်း (Fixtures) တွင် ရက်ကျော်ပွဲဟောင်းများ မပါဝင်စေရန် သီးသန့်ထားသည်
 all_matches = store["custom_matches"] + matches_source
-
-# စလစ်နှင့် ရလဒ်စစ်ဆေးရာတွင် ရက်ကျော်သွားသော archived ပွဲများကိုပါ ပြန်သုံးနိုင်ရန်
 archived_api_list = [
     v for v in (store.get("archived_api_matches") or {}).values()
     if isinstance(v, dict) and v.get("id") is not None
@@ -1920,12 +1747,11 @@ archived_custom_list = [
     v for v in (store.get("archived_custom_matches") or {}).values()
     if isinstance(v, dict) and v.get("id") is not None
 ]
-
-# စလစ်နှင့် ရလဒ်စစ်ဆေးရာတွင် API ရော Admin ပွဲဟောင်း/ဖျက်ပြီး ပွဲများ၏ ရလဒ်ပါ ပါဝင်စေရန်
 matches_lookup = {
     str(m["id"]): m
     for m in (archived_api_list + archived_custom_list + all_matches)
 }
+
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
     if not is_betting_closed(matches_lookup.get(str(leg.get("match_id", ""))), str(leg.get("match_id", "")), store.get("results", {}))[0]
@@ -1940,11 +1766,11 @@ st.title("⚽ MM Football Odds & Fixtures")
 if current_agent and agent_own_wallet and agent_downline:
     safe_ag_name = html.escape(str(current_agent.get("full_name") or current_agent["username"]))
     safe_ag_user = html.escape(str(current_agent["username"]))
-    safe_ag_phone = html.escape(str(current_agent.get("phone") or "-"))
+    safe_ag_phones = html.escape(get_agent_payment_phones_display(current_agent))
     st.markdown(
         f"""
         <div class="agent-banner">
-            <div>🤝 Agent: <strong>{safe_ag_name}</strong> (@{safe_ag_user}) • 📞 {safe_ag_phone}</div>
+            <div>🤝 Agent: <strong>{safe_ag_name}</strong> (@{safe_ag_user}) • 📞 {safe_ag_phones}</div>
             <div>👥 User: <strong>{agent_downline['user_count']}</strong> | 💰 Agent ငွေ: <strong>{agent_own_wallet['balance']:,.0f} ကျပ်</strong></div>
         </div>
         """,
@@ -2028,7 +1854,7 @@ with st.sidebar:
         st.header("🤝 Agent Portal")
         if current_agent and agent_own_wallet:
             st.success(f"**{current_agent.get('full_name') or current_agent['username']}** (@{current_agent['username']})")
-            st.caption(f"📞 ငွေသွင်း/ထုတ် နံပါတ်: `{current_agent.get('phone') or '-'}`")
+            st.caption(f"📞 ငွေသွင်း/ထုတ် နံပါတ်များ: `{get_agent_payment_phones_display(current_agent)}`")
             st.info(f"💰 Agent လက်ကျန်: **{agent_own_wallet['balance']:,.0f} ကျပ်**")
             if st.button("Agent Logout ထွက်မည်", use_container_width=True):
                 st.session_state.current_agent = None
@@ -2633,6 +2459,33 @@ if st.session_state.is_admin:
         st.subheader("🤝 Agent များ ထိန်းချုပ်ရန်")
         st.caption("Agent လင့်ခ်: `?agent=1` သို့မဟုတ် `?mode=agent` (သို့မဟုတ် `AGENT_QUERY_KEY` သတ်မှတ်ထားပါက `?ak=...`)")
 
+        with st.expander("📞 Admin ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ စီမံရန်"):
+            adm_extras = store.setdefault("admin_extra_phones", [])
+            st.markdown(f"**လက်ရှိ အသုံးပြုနေသော နံပါတ်များ:** `{get_admin_payment_phones_display(store)}`")
+            with st.form("add_admin_extra_phone_form", clear_on_submit=True):
+                new_adm_phone = st.text_input("အပို ဖုန်းနံပါတ် / Payment အချက်အလက် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (KPay / WavePay)")
+                if st.form_submit_button("➕ အပိုနံပါတ် ထည့်မည်", use_container_width=True):
+                    clean_ap = (new_adm_phone or "").strip()
+                    if not clean_ap:
+                        st.error("ဖုန်းနံပါတ် သို့မဟုတ် အချက်အလက် ထည့်ပါ။")
+                    elif clean_ap in adm_extras:
+                        st.warning("ဤနံပါတ် ထည့်ပြီးသား ဖြစ်ပါသည်။")
+                    else:
+                        adm_extras.append(clean_ap)
+                        append_audit_log(store, "admin", "ADD_ADMIN_EXTRA_PHONE", clean_ap, "Added extra deposit/withdraw phone")
+                        save_store(store)
+                        st.success("Admin အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
+                        st.rerun()
+
+            if adm_extras:
+                for idx_p, p_item in enumerate(list(adm_extras)):
+                    pc1, pc2 = st.columns([4, 1])
+                    pc1.markdown(f"- `{p_item}`")
+                    if pc2.button("🗑️", key=f"del_adm_ep_{idx_p}", use_container_width=True):
+                        adm_extras.pop(idx_p)
+                        save_store(store)
+                        st.rerun()
+
         with st.expander("➕ Agent အသစ်ဖန်တီးရန်"):
             if "new_agent_code_draft" not in st.session_state:
                 st.session_state.new_agent_code_draft = generate_unique_agent_code(store)
@@ -2661,33 +2514,6 @@ if st.session_state.is_admin:
                         st.rerun()
                     else:
                         st.error(msg)
-        with st.expander("📞 Admin ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ စီမံရန်"):
-            adm_extras = store.setdefault("admin_extra_phones", [])
-            st.markdown(f"**လက်ရှိ အသုံးပြုနေသော နံပါတ်များ:** `{format_all_payment_phones(ADMIN_PAYMENT_ACCOUNTS_TEXT, adm_extras)}`")
-
-            with st.form("add_admin_extra_phone_form", clear_on_submit=True):
-                new_adm_phone = st.text_input("အပို ဖုန်းနံပါတ် / Payment အချက်အလက် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (KPay / WavePay)")
-                if st.form_submit_button("➕ အပိုနံပါတ် ထည့်မည်", use_container_width=True):
-                    clean_ap = (new_adm_phone or "").strip()
-                    if not clean_ap:
-                        st.error("ဖုန်းနံပါတ် သို့မဟုတ် အချက်အလက် ထည့်ပါ။")
-                    elif clean_ap in adm_extras:
-                        st.warning("ဤနံပါတ် ထည့်ပြီးသား ဖြစ်ပါသည်။")
-                    else:
-                        adm_extras.append(clean_ap)
-                        append_audit_log(store, "admin", "ADD_ADMIN_EXTRA_PHONE", clean_ap, "Added extra deposit/withdraw phone")
-                        save_store(store)
-                        st.success("Admin အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
-                        st.rerun()
-
-        if adm_extras:
-            for idx_p, p_item in enumerate(list(adm_extras)):
-                pc1, pc2 = st.columns([4, 1])
-                pc1.markdown(f"- `{p_item}`")
-                if pc2.button("🗑️", key=f"del_adm_ep_{idx_p}", use_container_width=True):
-                    adm_extras.pop(idx_p)
-                    save_store(store)
-                    st.rerun()         
 
         agents = store.get("agents", [])
         if not agents:
@@ -2705,7 +2531,7 @@ if st.session_state.is_admin:
                     c1, c2 = st.columns([3, 2])
                     c1.markdown(f"**{ag.get('full_name') or auname}** (`@{auname}`) • Code: `{acode}`")
                     c1.caption(
-                        f"📞 နံပါတ်: `{ag.get('phone') or '-'}` • 👥 User: {ad['user_count']} • "
+                        f"📞 နံပါတ်များ: `{get_agent_payment_phones_display(ag)}` • 👥 User: {ad['user_count']} • "
                         f"Agent လက်ကျန်ငွေ: **{aw['balance']:,.0f} ကျပ်**"
                     )
                     c2.markdown(f"`{'ACTIVE' if astatus == 'active' else 'SUSPENDED'}`")
@@ -2902,7 +2728,6 @@ if st.session_state.is_admin:
         st.divider()
         st.subheader("🛡️ Security Audit Log")
         audit_entries = [x for x in store.get("audit_logs", []) if isinstance(x, dict)]
-
         if not audit_entries:
             st.caption("Audit log မှတ်တမ်း မရှိသေးပါ။")
         else:
@@ -2938,7 +2763,7 @@ if st.session_state.is_admin:
                 ["ALL"] + available_dates,
                 format_func=lambda x: "ရက်စွဲအားလုံး" if x == "ALL" else x,
                 key="audit_log_date_filter",
-                )
+            )
 
             shown_logs = [
                 row for row in enriched_logs
@@ -2990,7 +2815,7 @@ elif current_agent:
         st.subheader(f"👥 Agent (@{current_agent['username']}) အောက်ရှိ User များ")
         st.caption(
             f"🔑 Agent Code: `{get_agent_code(current_agent)}` • "
-            f"📞 ငွေသွင်း/ငွေထုတ် နံပါတ်: `{current_agent.get('phone') or '-'}`"
+            f"📞 ငွေသွင်း/ငွေထုတ် နံပါတ်များ: `{get_agent_payment_phones_display(current_agent)}`"
         )
 
         with st.expander("➕ User အသစ် ထည့်မည်"):
@@ -3190,7 +3015,7 @@ elif current_agent:
                                 "method": u_adj_method,
                                 "amount": float(u_adj_amt),
                                 "account_name": current_agent.get("full_name") or current_agent["username"],
-                                "account_phone": current_agent.get("phone") or "-",
+                                "account_phone": get_agent_payment_phones_display(current_agent),
                                 "ref_no": "AGENT",
                                 "note": u_adj_note.strip()[:120],
                                 "status": "APPROVED",
@@ -3281,10 +3106,44 @@ elif current_agent:
         m3.metric("⏳ စောင့်ဆိုင်းဆဲ", f"{agent_own_wallet['pending_deposit']:,.0f}")
         m4.metric("📤 ငွေထုတ်ပြီး (လက်ကျန်မှ)", f"{agent_own_wallet['approved_withdraw']:,.0f}")
 
+        ag_obj_in_store = next(
+            (a for a in store.get("agents", []) if isinstance(a, dict) and a.get("id") == current_agent.get("id")),
+            current_agent,
+        )
+        ag_extras = ag_obj_in_store.setdefault("extra_phones", [])
+        ag_all_phones_str = get_agent_payment_phones_display(ag_obj_in_store)
+
         st.info(
-            f"📌 **{ADMIN_PAYMENT_ACCOUNTS_TEXT}**\n\n"
+            f"📌 **{get_admin_payment_phones_display(store)}**\n\n"
+            f"📞 **သင့် User များသို့ ပြသမည့် ငွေသွင်း/ထုတ် နံပါတ်များ:** `{ag_all_phones_str}`\n\n"
             f"🎁 Admin ထံ ငွေသွင်းလျှင် **+40%** အပိုရရှိမည်ဖြစ်ပြီး၊ Admin ထံမှ ငွေထုတ်လျှင် **-40%** နုတ်ယူ၍ လွှဲပေးပါမည်။"
         )
+
+        with st.expander("📞 ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ ထည့်ရန် / စီမံရန်"):
+            with st.form("agent_add_extra_phone_form", clear_on_submit=True):
+                new_ag_p = st.text_input("အပို ဖုန်းနံပါတ် / Payment အချက်အလက် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (WavePay)")
+                if st.form_submit_button("➕ နံပါတ် ထည့်မည်", use_container_width=True):
+                    clean_agp = (new_ag_p or "").strip()
+                    if not clean_agp:
+                        st.error("ဖုန်းနံပါတ် ထည့်ပါ။")
+                    elif clean_agp in ag_extras or clean_agp == (ag_obj_in_store.get("phone") or "").strip():
+                        st.warning("ဤနံပါတ် ရှိပြီးသား ဖြစ်ပါသည်။")
+                    else:
+                        ag_extras.append(clean_agp)
+                        st.session_state.current_agent = ag_obj_in_store
+                        save_store(store)
+                        st.success("အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
+                        st.rerun()
+
+            if ag_extras:
+                for idx_ap, ap_item in enumerate(list(ag_extras)):
+                    ac1, ac2 = st.columns([4, 1])
+                    ac1.markdown(f"- `{ap_item}`")
+                    if ac2.button("🗑️", key=f"del_ag_ep_{current_agent['id']}_{idx_ap}", use_container_width=True):
+                        ag_extras.pop(idx_ap)
+                        st.session_state.current_agent = ag_obj_in_store
+                        save_store(store)
+                        st.rerun()
 
         ag_c1, ag_c2 = st.columns(2)
         with ag_c1:
@@ -3332,46 +3191,6 @@ elif current_agent:
                             save_store(store)
                             st.success("Agent ငွေသွင်းတောင်းဆိုမှု တင်ပြီးပါပြီ။")
                             st.rerun()
-        ag_obj_in_store = next(
-            (a for a in store.get("agents", []) if isinstance(a, dict) and a.get("id") == current_agent.get("id")),
-            current_agent,
-        )
-        ag_extras = ag_obj_in_store.setdefault("extra_phones", [])
-        ag_all_phones_str = format_all_payment_phones((ag_obj_in_store.get("phone") or "").strip(), ag_extras)
-
-        st.info(
-            f"📌 **{ADMIN_PAYMENT_ACCOUNTS_TEXT}**\n\n"
-            f"📞 **သင့် User များသို့ ပြသမည့် ငွေသွင်း/ထုတ် နံပါတ်များ:** `{ag_all_phones_str}`\n\n"
-            f"🎁 Admin ထံ ငွေသွင်းလျှင် **+40%** အပိုရရှိမည်ဖြစ်ပြီး၊ Admin ထံမှ ငွေထုတ်လျှင် **-40%** နုတ်ယူ၍ လွှဲပေးပါမည်။"
-        )
-
-        with st.expander("📞 ငွေသွင်း/ထုတ် အပိုဖုန်းနံပါတ်များ ထည့်ရန် / စီမံရန်"):
-            with st.form("agent_add_extra_phone_form", clear_on_submit=True):
-                new_ag_p = st.text_input("အပို ဖုန်းနံပါတ် ထည့်ရန်", placeholder="ဥပမာ - 09xxxxxxxxx (WavePay)")
-                if st.form_submit_button("➕ နံပါတ် ထည့်မည်", use_container_width=True):
-                    clean_agp = (new_ag_p or "").strip()
-                    if not clean_agp:
-                        st.error("ဖုန်းနံပါတ် ထည့်ပါ။")
-                    elif not is_valid_mm_phone(clean_agp):
-                        st.error("ဖုန်းနံပါတ် ပုံစံ မမှန်ကန်ပါ (ဥပမာ - 09xxxxxxxxx)။")
-                    elif clean_agp in ag_extras or clean_agp == (ag_obj_in_store.get("phone") or "").strip():
-                        st.warning("ဤနံပါတ် ရှိပြီးသား ဖြစ်ပါသည်။")
-                    else:
-                        ag_extras.append(clean_agp)
-                        st.session_state.current_agent = ag_obj_in_store
-                        save_store(store)
-                        st.success("အပိုဖုန်းနံပါတ် ထည့်ပြီးပါပြီ။")
-                        st.rerun()
-
-            if ag_extras:
-                for idx_ap, ap_item in enumerate(list(ag_extras)):
-                    ac1, ac2 = st.columns([4, 1])
-                    ac1.markdown(f"- `{ap_item}`")
-                    if ac2.button("🗑️", key=f"del_ag_ep_{current_agent['id']}_{idx_ap}", use_container_width=True):
-                        ag_extras.pop(idx_ap)
-                        st.session_state.current_agent = ag_obj_in_store
-                        save_store(store)
-                        st.rerun()
 
         with ag_c2:
             with st.container(border=True):
@@ -3766,7 +3585,7 @@ else:
             st.info("ငွေသွင်း-ငွေထုတ် ပြုလုပ်ရန် Login ဝင်ပါ။")
         else:
             u_agent = find_user_agent(store, current_user)
-            u_agent_phone = (u_agent.get("phone") or "").strip() if u_agent else ""
+            u_agent_phones_str = get_agent_payment_phones_display(u_agent) if u_agent else ""
 
             if not u_agent:
                 with st.expander("🤝 Agent Code နောက်မှ ထည့်သွင်းရန် (လက်ရှိ Admin တိုက်ရိုက် User ဖြစ်သည်)"):
@@ -3847,7 +3666,7 @@ else:
                         dep_note = st.text_input("မှတ်ချက်")
                         if st.form_submit_button("✅ ငွေသွင်းမည်", use_container_width=True):
                             clean_ref = re.sub(r"\s+", "", dep_ref or "")
-                            if u_agent and not u_agent_phone:
+                            if u_agent and u_agent_phones_str == "-":
                                 st.error("သင့် Agent ၏ ငွေသွင်း/ငွေထုတ် ဖုန်းနံပါတ် မသတ်မှတ်ရသေးပါ။")
                             elif float(dep_amount) < MIN_DEPOSIT_MMK:
                                 st.error(f"အနည်းဆုံး {MIN_DEPOSIT_MMK:,} ကျပ် သွင်းရပါမည်။")
@@ -3866,7 +3685,7 @@ else:
                                     current_user,
                                 )
                                 fresh_ag = find_user_agent(latest_store, fresh_u) or u_agent
-                                fresh_ag_phone = (fresh_ag.get("phone") or "").strip() if fresh_ag else ""
+                                fresh_ag_phones = get_agent_payment_phones_display(fresh_ag) if fresh_ag else get_admin_payment_phones_display(latest_store)
                                 latest_store.setdefault("transactions", []).append({
                                     "tx_id": f"DEP-{int(datetime.now().timestamp() * 1000)}",
                                     "user_id": fresh_u["id"],
@@ -3874,7 +3693,7 @@ else:
                                     "user_name": fresh_u.get("full_name") or fresh_u["username"],
                                     "agent_id": fresh_ag["id"] if fresh_ag else None,
                                     "agent_username": fresh_ag["username"] if fresh_ag else None,
-                                    "agent_phone": fresh_ag_phone if fresh_ag else ADMIN_PAYMENT_ACCOUNTS_TEXT,
+                                    "agent_phone": fresh_ag_phones,
                                     "tx_type": "DEPOSIT",
                                     "method": dep_method,
                                     "amount": float(dep_amount),
@@ -3909,7 +3728,7 @@ else:
                         wd_note = st.text_input("မှတ်ချက်", key="wd_n")
                         if st.form_submit_button("💸 ငွေထုတ်မည်", use_container_width=True):
                             fresh_w = get_user_wallet_summary(store, current_user, matches_lookup)
-                            if u_agent and not u_agent_phone:
+                            if u_agent and u_agent_phones_str == "-":
                                 st.error("သင့် Agent ၏ ငွေသွင်း/ငွေထုတ် ဖုန်းနံပါတ် မသတ်မှတ်ရသေးပါ။")
                             elif float(wd_amount) < MIN_WITHDRAW_MMK:
                                 st.error(f"အနည်းဆုံး {MIN_WITHDRAW_MMK:,} ကျပ် ထုတ်ရပါမည်။")
@@ -3924,7 +3743,7 @@ else:
                                     current_user,
                                 )
                                 fresh_ag = find_user_agent(latest_store, fresh_u) or u_agent
-                                fresh_ag_phone = (fresh_ag.get("phone") or "").strip() if fresh_ag else ""
+                                fresh_ag_phones = get_agent_payment_phones_display(fresh_ag) if fresh_ag else get_admin_payment_phones_display(latest_store)
                                 latest_store.setdefault("transactions", []).append({
                                     "tx_id": f"WDR-{int(datetime.now().timestamp() * 1000)}",
                                     "user_id": fresh_u["id"],
@@ -3932,7 +3751,7 @@ else:
                                     "user_name": fresh_u.get("full_name") or fresh_u["username"],
                                     "agent_id": fresh_ag["id"] if fresh_ag else None,
                                     "agent_username": fresh_ag["username"] if fresh_ag else None,
-                                    "agent_phone": fresh_ag_phone if fresh_ag else ADMIN_PAYMENT_ACCOUNTS_TEXT,
+                                    "agent_phone": fresh_ag_phones,
                                     "tx_type": "WITHDRAW",
                                     "method": wd_method,
                                     "amount": float(wd_amount),
