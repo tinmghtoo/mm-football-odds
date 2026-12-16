@@ -142,6 +142,137 @@ ALLOWED_TX_STATUSES = {"PENDING", "APPROVED", "REJECTED"}
 ALLOWED_TX_TYPES = {"DEPOSIT", "WITHDRAW"}
 ALLOWED_BET_MODES = {"SINGLE", "ACCUMULATOR"}
 ALLOWED_FAVORITES = {"HOME", "AWAY", "EVEN"}
+FINISHED_MATCH_STATUSES = {"FINISHED", "FT", "AWARDED"}
+ARCHIVE_RETENTION_DAYS = 45
+
+
+def archive_api_results_for_slips(store: dict, matches: list[dict]) -> bool:
+    """Persist finished API match scores and compact match info in store for slip settlement."""
+    if not isinstance(matches, list) or not matches:
+        return False
+    if st.session_state.get("store_read_only"):
+        return False
+
+    results_map = store.setdefault("results", {})
+    archived = store.setdefault("archived_api_matches", {})
+    changed = False
+
+    for m in matches:
+        if not isinstance(m, dict) or m.get("id") is None:
+            continue
+        mid = str(m["id"])
+        status_val = str(m.get("status") or "").upper()
+        ft = (m.get("score") or {}).get("fullTime") or {}
+        h_score = ft.get("home")
+        a_score = ft.get("away")
+
+        if status_val in FINISHED_MATCH_STATUSES and h_score is not None and a_score is not None:
+            score_obj = {"home": int(h_score), "away": int(a_score)}
+            if results_map.get(mid) != score_obj:
+                results_map[mid] = score_obj
+                changed = True
+
+            compact_info = {
+                "id": mid,
+                "competition": {
+                    "code": (m.get("competition") or {}).get("code"),
+                    "name": (m.get("competition") or {}).get("name"),
+                },
+                "utcDate": m.get("utcDate"),
+                "status": status_val,
+                "homeTeam": {
+                    "name": (m.get("homeTeam") or {}).get("name"),
+                    "shortName": (m.get("homeTeam") or {}).get("shortName"),
+                },
+                "awayTeam": {
+                    "name": (m.get("awayTeam") or {}).get("name"),
+                    "shortName": (m.get("awayTeam") or {}).get("shortName"),
+                },
+                "score": {"fullTime": {"home": int(h_score), "away": int(a_score)}},
+            }
+            if archived.get(mid) != compact_info:
+                archived[mid] = compact_info
+                changed = True
+
+    # ရက်အလွန်ကြာသွားသော archive မှတ်တမ်းဟောင်းများကို ရှင်းလင်းရန်
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_RETENTION_DAYS)
+    stale_ids = []
+    for k, item in archived.items():
+        if not isinstance(item, dict):
+            stale_ids.append(k)
+            continue
+        utc_raw = item.get("utcDate")
+        if utc_raw:
+            try:
+                m_dt = datetime.fromisoformat(str(utc_raw).replace("Z", "+00:00"))
+                if m_dt < cutoff_dt:
+                    stale_ids.append(k)
+            except Exception:
+                pass
+
+    for k in stale_ids:
+        archived.pop(k, None)
+        changed = True
+
+    if changed:
+        save_store(store)
+    return changed
+
+def sync_api_matches_to_store(store: dict, matches: list[dict]) -> bool:
+    """API matches and finished scores are archived in Google Sheet store so they persist past date changes."""
+    if not isinstance(matches, list) or not matches:
+        return False
+    if st.session_state.get("store_read_only"):
+        return False
+
+    archive = store.setdefault("api_matches_archive", {})
+    results_map = store.setdefault("results", {})
+    changed = False
+
+    for m in matches:
+        if not isinstance(m, dict) or m.get("id") is None:
+            continue
+        mid = str(m["id"])
+        status_val = str(m.get("status") or "").upper()
+        ft = (m.get("score") or {}).get("fullTime") or {}
+        h_score = ft.get("home")
+        a_score = ft.get("away")
+
+        compact_match = {
+            "id": mid,
+            "competition": {
+                "code": (m.get("competition") or {}).get("code"),
+                "name": (m.get("competition") or {}).get("name"),
+            },
+            "utcDate": m.get("utcDate"),
+            "status": status_val,
+            "homeTeam": {
+                "name": (m.get("homeTeam") or {}).get("name"),
+                "shortName": (m.get("homeTeam") or {}).get("shortName"),
+            },
+            "awayTeam": {
+                "name": (m.get("awayTeam") or {}).get("name"),
+                "shortName": (m.get("awayTeam") or {}).get("shortName"),
+            },
+            "score": {"fullTime": {"home": h_score, "away": a_score}},
+        }
+
+        prev = archive.get(mid)
+        if prev != compact_match:
+            archive[mid] = compact_match
+            changed = True
+
+        # ပွဲပြီးသွားပြီး ဂိုးရလဒ်ပါလျှင် results map ထဲတွင်ပါ သိမ်းထားမည်
+        if status_val in FINISHED_STATUSES and h_score is not None and a_score is not None:
+            new_res = {"home": int(h_score), "away": int(a_score)}
+            if results_map.get(mid) != new_res:
+                results_map[mid] = new_res
+                changed = True
+
+    if changed:
+        save_store(store)
+    return changed
+
 
 def load_store() -> dict:
     try:
@@ -278,6 +409,11 @@ def sanitize_store_schema(data: dict) -> dict:
         if isinstance(t, dict) and is_strict_amount(t.get("amount", 0), min_val=0.0)
     ]
     clean["audit_logs"] = [x for x in (data.get("audit_logs") or []) if isinstance(x, dict)][-500:]
+    clean["archived_api_matches"] = (
+        data.get("archived_api_matches")
+        if isinstance(data.get("archived_api_matches"), dict)
+        else {}
+    )
     return clean
 
 def is_strong_secret(secret_val: str, min_len: int = 8) -> tuple[bool, str]:
@@ -593,6 +729,7 @@ DEFAULT_STORE = {
     "transactions": [],
     "agent_transactions": [],
     "audit_logs": [],
+    "archived_api_matches": {},
 }
 
 
@@ -1695,15 +1832,25 @@ current_user = st.session_state.current_user
 current_agent = st.session_state.current_agent
 
 # ---------- Load Matches Early ----------
+# ---------- Load Matches Early ----------
 if st.session_state.api_key:
     api_matches, api_err = fetch_api_matches(st.session_state.api_key)
+    if not api_err and api_matches:
+        archive_api_results_for_slips(store, api_matches)
     matches_source = DEMO_MATCHES if api_err else api_matches
 else:
     api_err = None
     matches_source = DEMO_MATCHES
 
+# ပင်မ ပွဲစဉ်စာရင်း (Fixtures) တွင် ရက်ကျော်ပွဲဟောင်းများ မပါဝင်စေရန် သီးသန့်ထားသည်
 all_matches = store["custom_matches"] + matches_source
-matches_lookup = {str(m["id"]): m for m in all_matches}
+
+# စလစ်နှင့် ရလဒ်စစ်ဆေးရာတွင် ရက်ကျော်သွားသော archived ပွဲများကိုပါ ပြန်သုံးနိုင်ရန်
+archived_list = [
+    v for v in (store.get("archived_api_matches") or {}).values()
+    if isinstance(v, dict) and v.get("id") is not None
+]
+matches_lookup = {str(m["id"]): m for m in (archived_list + all_matches)}
 
 st.session_state.acc_cart = [
     leg for leg in st.session_state.acc_cart
