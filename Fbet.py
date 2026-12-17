@@ -2455,15 +2455,7 @@ if st.session_state.is_admin:
                             updated = False
                             for item in latest.get("transactions", []):
                                 if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
-                                    if item.get("tx_type") == "WITHDRAW":
-                                        u_ref = next(
-                                            (u for u in latest.get("users", []) if u.get("id") == item.get("user_id") or u.get("username") == item.get("username")),
-                                            {"id": item.get("user_id"), "username": item.get("username")},
-                                        )
-                                        cur_bal = float(get_user_wallet_summary(latest, u_ref, matches_lookup)["balance"])
-                                        if cur_bal < float(item.get("amount", 0) or 0):
-                                            st.error("User လက်ကျန်ငွေ မလုံလောက်ပါ။")
-                                            st.stop()
+                                    # PENDING အဆင့်ကတည်းက reserved_withdraw အဖြစ် နုတ်ပြီးသားဖြစ်၍ ထပ်မစစ်တော့ပါ
                                     item["status"] = "APPROVED"
                                     item["updated_at"] = datetime.now(MMT_TZ).isoformat()
                                     updated = True
@@ -3162,14 +3154,7 @@ elif current_agent:
                                 updated = False
                                 for item in latest.get("transactions", []):
                                     if item.get("tx_id") == tx_id and item.get("status") == "PENDING":
-                                        if item.get("tx_type") == "WITHDRAW":
-                                            u_ref = next(
-                                                (u for u in latest.get("users", []) if u.get("id") == item.get("user_id") or u.get("username") == item.get("username")),
-                                                {"id": item.get("user_id"), "username": item.get("username")},
-                                            )
-                                            if float(get_user_wallet_summary(latest, u_ref, matches_lookup)["balance"]) < float(item.get("amount", 0) or 0):
-                                                st.error("User လက်ကျန်ငွေ မလုံလောက်ပါ။")
-                                                st.stop()
+                                        # PENDING အဆင့်ကတည်းက reserved_withdraw အဖြစ် နုတ်ပြီးသားဖြစ်၍ ထပ်မစစ်တော့ပါ
                                         item["status"] = "APPROVED"
                                         item["agent_id"] = current_agent["id"]
                                         item["agent_username"] = current_agent["username"]
