@@ -1194,6 +1194,31 @@ def get_agent_own_wallet_summary(store: dict, agent: dict, matches_lookup: dict 
     }
 
 
+def _normalize_phone_digits(phone: str) -> str:
+    return re.sub(r"[\s\-+]", "", (phone or "").strip())
+
+
+def check_duplicate_name_or_phone(store: dict, full_name: str, phone: str) -> list[str]:
+    warnings = []
+    clean_name = (full_name or "").strip().lower()
+    clean_phone = _normalize_phone_digits(phone)
+
+    all_accounts = [
+        ("User", u) for u in store.get("users", []) if isinstance(u, dict)
+    ] + [
+        ("Agent", a) for a in store.get("agents", []) if isinstance(a, dict)
+    ]
+
+    for role_lbl, acc in all_accounts:
+        acc_name = (acc.get("full_name") or "").strip().lower()
+        acc_phone = _normalize_phone_digits(acc.get("phone") or "")
+        if clean_name and acc_name and clean_name == acc_name:
+            warnings.append(f"အမည် '{full_name.strip()}' သည် {role_lbl} အကောင့် (@{acc.get('username')}) နှင့် တူနေပါသည်။")
+        if clean_phone and acc_phone and clean_phone == acc_phone:
+            warnings.append(f"ဖုန်းနံပါတ် '{phone.strip()}' သည် {role_lbl} အကောင့် (@{acc.get('username')}) နှင့် တူနေပါသည်။")
+    return warnings
+
+
 # ---------- User & Agent Auth Helpers ----------
 def register_user(
     store: dict,
@@ -1215,6 +1240,9 @@ def register_user(
     users = store.setdefault("users", [])
     if any((u.get("username") or "").lower() == clean_user for u in users if isinstance(u, dict)):
         return False, "ဤ Username ဖြင့် အကောင့်ရှိပြီးသား ဖြစ်ပါသည်။"
+    dup_warnings = check_duplicate_name_or_phone(store, full_name, clean_phone)
+    if dup_warnings:
+        return False, "⚠️ " + " / ".join(dup_warnings)
 
     salt, pw_hash = hash_secret_pbkdf2(password)
     new_user = {
@@ -1281,6 +1309,9 @@ def create_agent(store: dict, username: str, password: str, full_name: str = "",
         return False, "ဤ Agent Username ရှိပြီးသား ဖြစ်ပါသည်။"
     if any(get_agent_code(a) == clean_code for a in agents if isinstance(a, dict)):
         return False, "ဤ Agent Code ရှိပြီးသား ဖြစ်ပါသည်။ အခြား Code ထည့်ပါ။"
+    dup_warnings = check_duplicate_name_or_phone(store, full_name, clean_phone)
+    if dup_warnings:
+        return False, "⚠️ " + " / ".join(dup_warnings)
 
     salt, pw_hash = hash_secret_pbkdf2(password)
     new_agent = {
@@ -2557,11 +2588,39 @@ if st.session_state.is_admin:
                                 st.error("၆ လုံးအထက် ထည့်ပါ။")
 
                     if act3.button("🗑️ ဖျက်မည်", key=f"del_ag_{aid}", use_container_width=True):
+                        a_lower = (auname or "").lower()
                         store["agents"] = [x for x in store["agents"] if x["id"] != aid]
                         store["agent_transactions"] = [
                             t for t in store.get("agent_transactions", [])
-                            if t.get("agent_id") != aid and t.get("agent_username") != auname
+                            if t.get("agent_id") != aid and (t.get("agent_username") or "").lower() != a_lower
                         ]
+                        for u_item in store.get("users", []):
+                            if isinstance(u_item, dict) and (
+                                u_item.get("agent_id") == aid or (u_item.get("agent_username") or "").lower() == a_lower
+                            ):
+                                u_item["agent_id"] = None
+                                u_item["agent_username"] = None
+                        for tx_item in store.get("transactions", []):
+                            if isinstance(tx_item, dict) and (
+                                tx_item.get("agent_id") == aid or (tx_item.get("agent_username") or "").lower() == a_lower
+                            ):
+                                tx_item["agent_id"] = None
+                                tx_item["agent_username"] = None
+                        for s_item in store.get("slips", []):
+                            if isinstance(s_item, dict) and (
+                                s_item.get("agent_id") == aid or (s_item.get("agent_username") or "").lower() == a_lower
+                            ):
+                                s_item["agent_id"] = None
+                                s_item["agent_username"] = None
+                        for b_item in store.get("bet_ledger", []):
+                            if isinstance(b_item, dict) and (
+                                b_item.get("agent_id") == aid or (b_item.get("agent_username") or "").lower() == a_lower
+                            ):
+                                b_item["agent_id"] = None
+                                b_item["agent_username"] = None
+                        if st.session_state.get("current_agent") and st.session_state["current_agent"].get("id") == aid:
+                            st.session_state["current_agent"] = None
+                        append_audit_log(store, "admin", "DELETE_AGENT", f"@{auname}", f"id={aid}")
                         save_store(store)
                         st.rerun()
 
@@ -2876,11 +2935,50 @@ elif current_agent:
                                     st.error("၆ လုံးအထက် ထည့်ပါ။")
 
                         if b3.button("🗑️ ဖျက်မည်", key=f"ag_del_u_{uid}", use_container_width=True):
-                            store["users"] = [x for x in store["users"] if x.get("id") != uid]
-                            store["slips"] = [s for s in store.get("slips", []) if s.get("user_id") != uid and s.get("username") != uname]
-                            store["bet_ledger"] = [b for b in store.get("bet_ledger", []) if b.get("user_id") != uid and b.get("username") != uname]
-                            store["transactions"] = [t for t in store.get("transactions", []) if t.get("user_id") != uid and t.get("username") != uname]
+                            refund_amt = round(max(0.0, float(uw["balance"] or 0.0)), 2)
+                            u_lower = (uname or "").lower()
+                            if refund_amt > 0:
+                                now_iso = datetime.now(MMT_TZ).isoformat()
+                                store.setdefault("agent_transactions", []).append({
+                                    "tx_id": f"AGT-REF-{int(datetime.now().timestamp() * 1000)}",
+                                    "agent_id": current_agent["id"],
+                                    "agent_username": current_agent["username"],
+                                    "agent_name": current_agent.get("full_name") or current_agent["username"],
+                                    "tx_type": "DEPOSIT",
+                                    "method": "User Delete Refund",
+                                    "amount": refund_amt,
+                                    "bonus_amount": 0.0,
+                                    "credited_amount": refund_amt,
+                                    "account_name": f"Refund from @{uname}",
+                                    "account_phone": "-",
+                                    "ref_no": f"DEL-{uid}",
+                                    "note": f"User @{uname} ဖျက်သဖြင့် လက်ကျန်ငွေ ပြန်အမ်းခြင်း",
+                                    "status": "APPROVED",
+                                    "created_at": now_iso,
+                                    "updated_at": now_iso,
+                                })
+                            store["users"] = [x for x in store.get("users", []) if x.get("id") != uid]
+                            store["slips"] = [
+                                s for s in store.get("slips", [])
+                                if s.get("user_id") != uid and (s.get("username") or "").lower() != u_lower
+                            ]
+                            store["bet_ledger"] = [
+                                b for b in store.get("bet_ledger", [])
+                                if b.get("user_id") != uid and (b.get("username") or "").lower() != u_lower
+                            ]
+                            store["transactions"] = [
+                                t for t in store.get("transactions", [])
+                                if t.get("user_id") != uid and (t.get("username") or "").lower() != u_lower
+                            ]
+                            append_audit_log(
+                                store,
+                                f"agent:{current_agent['username']}",
+                                "DELETE_USER_REFUND",
+                                f"@{uname}",
+                                f"refund={refund_amt:,.0f}",
+                            )
                             save_store(store)
+                            st.success(f"User @{uname} ကို ဖျက်ပြီး လက်ကျန်ငွေ {refund_amt:,.0f} ကျပ်ကို သင့်ထံ ပြန်ပေါင်းပေးပြီးပါပြီ။")
                             st.rerun()
 
     with ag_tab2:
@@ -3551,33 +3649,35 @@ else:
             if not single_evaluated and not acc_evaluated:
                 st.info("စလစ် မရှိသေးပါ။")
             else:
-                st.markdown("### 1️⃣ Single Bet")
-                if not single_evaluated:
-                    st.caption("မရှိသေးပါ။")
-                else:
-                    for idx, (raw_s, ev) in enumerate(single_evaluated, start=1):
-                        lg = ev["legs"][0]
-                        title_txt = f"Single Bet #{idx} — {format_matchup_plain(lg)}"
-                        components.html(
-                            build_individual_slip_html(current_user, raw_s, ev, title_txt, contact_info),
-                            height=280,
-                            scrolling=True,
-                        )
+                s_tab_lbl = f"1️⃣ Single Bet ({len(single_evaluated)})"
+                a_tab_lbl = f"🎲 မောင်း ({len(acc_evaluated)})"
+                slip_tab_single, slip_tab_acc = st.tabs([s_tab_lbl, a_tab_lbl])
 
-                st.divider()
+                with slip_tab_single:
+                    if not single_evaluated:
+                        st.caption("Single Bet စလစ် မရှိသေးပါ။")
+                    else:
+                        for idx, (raw_s, ev) in enumerate(single_evaluated, start=1):
+                            lg = ev["legs"][0]
+                            title_txt = f"Single Bet #{idx} — {format_matchup_plain(lg)}"
+                            components.html(
+                                build_individual_slip_html(current_user, raw_s, ev, title_txt, contact_info),
+                                height=280,
+                                scrolling=True,
+                            )
 
-                st.markdown("### 2️⃣ မောင်း (Accumulator)")
-                if not acc_evaluated:
-                    st.caption("မရှိသေးပါ။")
-                else:
-                    for idx, (raw_s, ev) in enumerate(acc_evaluated, start=1):
-                        title_txt = f"မောင်း #{idx} — {len(ev['legs'])} ပွဲ"
-                        box_height = min(560, 250 + len(ev["legs"]) * 44)
-                        components.html(
-                            build_individual_slip_html(current_user, raw_s, ev, title_txt, contact_info),
-                            height=box_height,
-                            scrolling=True,
-                        )
+                with slip_tab_acc:
+                    if not acc_evaluated:
+                        st.caption("မောင်းစလစ် မရှိသေးပါ။")
+                    else:
+                        for idx, (raw_s, ev) in enumerate(acc_evaluated, start=1):
+                            title_txt = f"မောင်း #{idx} — {len(ev['legs'])} ပွဲ"
+                            box_height = min(560, 250 + len(ev["legs"]) * 44)
+                            components.html(
+                                build_individual_slip_html(current_user, raw_s, ev, title_txt, contact_info),
+                                height=box_height,
+                                scrolling=True,
+                            )
 
     with tab3:
         st.subheader("💳 ငွေသွင်း / ငွေထုတ်")
