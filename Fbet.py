@@ -127,6 +127,10 @@ MIN_WITHDRAW_MMK = 10000
 USER_SLIP_HISTORY_LIMIT = 200
 ADMIN_SLIP_HISTORY_LIMIT = 200
 MAX_ACC_LEGS = 12
+MIN_SINGLE_STAKE_MMK = 1000
+MAX_SINGLE_STAKE_MMK = 500_000
+MIN_ACC_STAKE_MMK = 500
+MAX_ACC_STAKE_MMK = 20_000
 SINGLE_WIN_FEE_RATE = 0.05       # Single နိုင်လျှင် 5% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
 ACC_WIN_FEE_RATE = 0.15          # မောင်းနိုင်လျှင် 15% ဖြတ်ယူမည် (Admin သို့သာ ရောက်မည်)
 AGENT_DEPOSIT_BONUS_RATE = 0.40  # Admin ထံ Agent ငွေသွင်းလျှင် 40% ပိုရမည်
@@ -3382,7 +3386,14 @@ else:
                 if len(st.session_state.acc_cart) < 2:
                     st.warning("မောင်းလောင်းရန် အနည်းဆုံး ၂ ပွဲ ရွေးပါ။")
                 else:
-                    acc_stake = st.number_input("ထည့်ငွေ (ကျပ်)", min_value=100, step=100, value=1000, key="acc_stake_live")
+                    acc_stake = st.number_input(
+                        f"ထည့်ငွေ (ကျပ်) • {MIN_ACC_STAKE_MMK:,} - {MAX_ACC_STAKE_MMK:,}",
+                        min_value=MIN_ACC_STAKE_MMK,
+                        max_value=MAX_ACC_STAKE_MMK,
+                        step=500,
+                        value=MIN_ACC_STAKE_MMK,
+                        key="acc_stake_live",
+                    )
                     est_net = round(float(acc_stake) * cart_full_win_mult * (1.0 - ACC_WIN_FEE_RATE), 2)
                     st.info(f"💰 အပြည့်နိုင်လျှင်ရမည် ({acc_fee_pct}% ဖြတ်ပြီး): **{est_net:,.0f} ကျပ်**")
                     col_a1, col_a2 = st.columns(2)
@@ -3401,7 +3412,9 @@ else:
                             st.error(f"မောင်းကို အများဆုံး {MAX_ACC_LEGS} သင်းသာ ထည့်နိုင်ပါသည်။")
                         elif closed_legs:
                             st.error("ကြေးပိတ်ပြီးသော ပွဲပါဝင်နေပါသည်။ ဖယ်ရှားပြီး ပြန်တင်ပါ။")
-                        elif not is_valid_amount(acc_stake, 100.0) or float(acc_stake) > fresh_wallet["balance"]:
+                        elif not is_valid_amount(acc_stake, float(MIN_ACC_STAKE_MMK), float(MAX_ACC_STAKE_MMK)):
+                            st.error(f"မောင်းလောင်းကြေးသည် {MIN_ACC_STAKE_MMK:,} ကျပ်မှ {MAX_ACC_STAKE_MMK:,} ကျပ်အတွင်း ဖြစ်ရပါမည်။")
+                        elif float(acc_stake) > fresh_wallet["balance"]:
                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                         else:
                             acc_slip = {
@@ -3553,10 +3566,11 @@ else:
                                 b_col1, b_col2 = st.columns(2)
                                 with b_col1:
                                     single_stake = st.number_input(
-                                        "ထည့်ငွေ (ကျပ်)",
-                                        min_value=100,
-                                        step=100,
-                                        value=1000,
+                                        f"ထည့်ငွေ (ကျပ်) • {MIN_SINGLE_STAKE_MMK:,} - {MAX_SINGLE_STAKE_MMK:,}",
+                                        min_value=MIN_SINGLE_STAKE_MMK,
+                                        max_value=MAX_SINGLE_STAKE_MMK,
+                                        step=1000,
+                                        value=MIN_SINGLE_STAKE_MMK,
                                         key=f"sstake_{mid}",
                                     )
                                     if st.button("1️⃣ Single တင်မည်", key=f"btn_single_{mid}", use_container_width=True):
@@ -3569,7 +3583,9 @@ else:
                                         fresh_wallet = get_user_wallet_summary(latest, fresh_u_obj, matches_lookup)
                                         if now_closed:
                                             st.error(now_reason)
-                                        elif not is_valid_amount(single_stake, 100.0) or float(single_stake) > fresh_wallet["balance"]:
+                                        elif not is_valid_amount(single_stake, float(MIN_SINGLE_STAKE_MMK), float(MAX_SINGLE_STAKE_MMK)):
+                                            st.error(f"Single လောင်းကြေးသည် {MIN_SINGLE_STAKE_MMK:,} ကျပ်မှ {MAX_SINGLE_STAKE_MMK:,} ကျပ်အတွင်း ဖြစ်ရပါမည်။")
+                                        elif float(single_stake) > fresh_wallet["balance"]:
                                             st.error("လက်ကျန်ငွေ မလုံလောက်ပါ။")
                                         else:
                                             sgl_slip = {
